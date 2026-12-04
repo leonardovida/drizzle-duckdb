@@ -159,8 +159,8 @@ function isPgDuckClient(client: DuckDBExecutionClient): client is PgDuckClient {
   return typeof (client as PgDuckClient).query === 'function';
 }
 
-function isNodeApiConnection(
-  client: DuckDBExecutionClient
+export function isNodeApiConnection(
+  client: DuckDBClientLike
 ): client is DuckDBConnection {
   return typeof (client as DuckDBConnection).run === 'function';
 }
@@ -980,6 +980,7 @@ type StreamResultLike = ResultTypeMetadataLike &
     yieldRowsJson?: () => AsyncIterable<unknown[][]>;
     close?: () => Promise<void> | void;
     cancel?: () => Promise<void> | void;
+    closeSync?: () => void;
   };
 
 async function* yieldChunkRows(
@@ -1027,6 +1028,12 @@ async function* yieldChunkRows(
 
 async function closeStreamResult(result: StreamResultLike): Promise<void> {
   try {
+    // node-api 2.0 results close with closeSync(). On DuckDB 2.0 a streaming
+    // result that was not read to the end blocks its connection until then.
+    if (typeof result.closeSync === 'function') {
+      result.closeSync();
+      return;
+    }
     if (typeof result.close === 'function') {
       await result.close();
       return;

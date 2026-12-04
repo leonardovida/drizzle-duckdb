@@ -467,8 +467,9 @@ export interface DuckLakeMergeAdjacentFilesOptions {
   maxFileSize?: number | bigint | SQLWrapper;
   maxCompactedFiles?: number | bigint | SQLWrapper;
   /**
-   * Only merge files written at or after this time. MotherDuck DuckLake
-   * supports it. The DuckLake extension that ships for DuckDB 1.5.6 does not.
+   * Only merge files written at or after this time. MotherDuck DuckLake and
+   * the DuckLake extension for DuckDB 2.0.1 support it. The one that ships for
+   * DuckDB 1.5.6 does not.
    */
   newerThan?: Date | string | SQLWrapper;
   /** Only merge files written before this time. Same support as `newerThan`. */

@@ -3390,15 +3390,18 @@ test('test mode date for timestamp with timezone', async () => {
 });
 
 test('test mode string for timestamp with timezone in UTC timezone', async () => {
-  // DuckDB doesn't expose or change session timezones like Postgres; assert unsupported.
+  // DuckDB 1.x has no SHOW TIMEZONE. DuckDB 2.0 reports the TimeZone setting.
   const { db } = ctx;
-  let tzErr = false;
+  let rows: Record<string, unknown>[] | undefined;
   try {
-    await db.execute(sql`show timezone`);
+    rows = await db.execute(sql`show timezone`);
   } catch {
-    tzErr = true;
+    rows = undefined;
   }
-  assert(tzErr);
+  if (rows) {
+    expect(rows).toHaveLength(1);
+    expect(typeof rows[0]!.timezone).toBe('string');
+  }
 });
 
 test('test mode string for timestamp with timezone in different timezone', async () => {

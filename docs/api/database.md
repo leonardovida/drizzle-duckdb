@@ -212,7 +212,7 @@ await db.transaction(async (tx) => {
 
 > **Savepoint Limitation**
 >
-> DuckDB 1.4.x and 1.5.x do not support `SAVEPOINT`. Nested transactions reuse the outer transaction, and a rollback in a nested transaction aborts the entire transaction.
+> DuckDB 1.x and 2.0 do not support `SAVEPOINT`. Nested transactions reuse the outer transaction, and a rollback in a nested transaction aborts the entire transaction.
 
 A statement that fails inside the callback aborts the DuckDB transaction. If you catch it and continue, `db.transaction()` rolls back and rejects with `DuckDB aborted the transaction because a statement inside it failed. ...`, with the statement error as `cause`.
 

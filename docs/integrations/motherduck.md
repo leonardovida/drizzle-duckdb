@@ -57,6 +57,16 @@ const db = drizzle(connection);
 >
 > Always use environment variables for tokens. Never hardcode credentials.
 
+### DuckDB Client Versions
+
+MotherDuck runs DuckDB 2.0.1 and accepts `@duckdb/node-api` clients on the 1.4, 1.5 and 2.0.1 lines. DuckDB 2.0.0 clients cannot connect, so the peer range skips 2.0.0. Use a 2.0.1 client for the newest features and optimizations. MotherDuck still accepts 1.4 and 1.5 clients, without the 2.0 optimizations.
+
+Some behavior depends on the client line:
+
+- DuckDB 2.0 aborts a transaction on every failed statement. DuckDB 1.x keeps it open after parser, binder and catalog errors. See [Transactions]({{ '/core/transactions' | relative_url }}).
+- The 2.0 table function overloads in `motherDuckTableFunction()`, such as `parquet_page_index`, the `read_single_*_file` readers and the newer Iceberg metadata functions, need a 2.0.1 client.
+- MotherDuck does not support DuckLake 1.1, triggers or nested schemas yet.
+
 ### Bound the Connection Time
 
 By default the MotherDuck extension sets no overall deadline for opening a connection and keeps retrying network errors. Add `connection_timeout` to the path to fail fast instead, for example in a serverless handler with its own deadline:
