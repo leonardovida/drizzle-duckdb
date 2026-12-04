@@ -57,7 +57,7 @@ import {
   type ExecuteBatchesRawChunk,
   type ExecuteInBatchesOptions,
 } from './client.ts';
-import { isPool } from './client.ts';
+import { isPgDuckClient, isPool } from './client.ts';
 import {
   createDuckDBSelectMethods,
   DuckDBQueryBuilder,
@@ -700,9 +700,10 @@ export class DuckDBSession<
   };
 
   /**
-   * DuckDB keeps parser and binder failures recoverable but aborts the
-   * transaction on execution failures. COMMIT then succeeds without saving
-   * anything, so probe the transaction before committing.
+   * DuckDB 1.x keeps parser and binder failures recoverable but aborts the
+   * transaction on execution failures. DuckDB 2.0 aborts it on any failure.
+   * COMMIT then succeeds without saving anything, so probe the transaction
+   * before committing.
    */
   private async assertTransactionNotAborted(): Promise<void> {
     if (!this.statementFailures?.length) {
@@ -956,6 +957,11 @@ export class DuckDBSession<
     }
   }
 
+  /** Only a pg_duckdb client can run SAVEPOINT. */
+  mayUseSavepoints(): boolean {
+    return !isPool(this.client) && isPgDuckClient(this.client);
+  }
+
   markRollbackOnly(cause?: unknown): void {
     this.rollbackOnly = true;
     this.rollbackOnlyCause ??= cause;
@@ -1101,8 +1107,13 @@ export class DuckDBTransaction<
       this.nestedIndex + 1
     );
 
-    // Check dialect-level savepoint support (per-instance, not global)
-    if (internals.dialect.areSavepointsUnsupported()) {
+    // DuckDB has no SAVEPOINT, and on DuckDB 2.0 the parser error of a probe
+    // aborts the outer transaction. Only pg_duckdb clients, which run through
+    // Postgres, probe for savepoints.
+    if (
+      !internals.session.mayUseSavepoints() ||
+      internals.dialect.areSavepointsUnsupported()
+    ) {
       return this.runNestedWithoutSavepoint(transaction, nestedTx);
     }
 

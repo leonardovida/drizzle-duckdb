@@ -36,7 +36,7 @@ Without a pool (`pool: false`, or a single connection or `pg.Client` passed to `
 
 ## Streaming Inside a Transaction
 
-`tx.executeBatches()` streams on the transaction's connection. Until the loop finishes or breaks, any other query on `tx` throws `This connection is streaming a result from executeBatches()`, because DuckDB would end the open result early. Collect what you need inside the loop and write after it:
+`tx.executeBatches()` streams on the transaction's connection. Until the loop finishes or breaks, any other query on `tx` throws `This connection is streaming a result from executeBatches()`, because DuckDB 1.x would end the open result early and DuckDB 2.0 refuses the query. Collect what you need inside the loop and write after it:
 
 ```typescript
 await db.transaction(async (tx) => {
@@ -138,7 +138,7 @@ try {
 }
 ```
 
-Parser errors and catalog errors, such as a typo in SQL or a missing table, do not abort a DuckDB transaction. The transaction can continue after you catch them.
+On DuckDB 1.x, parser errors and catalog errors, such as a typo in SQL or a missing table, do not abort the transaction, and it can continue after you catch them. DuckDB 2.0 aborts the transaction on every failed statement, so a caught typo or missing table also makes `db.transaction()` reject with the error above.
 
 If `COMMIT` itself fails, `db.transaction()` rejects with the commit error.
 
@@ -156,7 +156,7 @@ If `COMMIT` itself fails, `db.transaction()` rejects with the commit error.
 
 > **DuckDB Limitation**
 >
-> DuckDB 1.4.x and 1.5.x do **not** support `SAVEPOINT`. The first nested `tx.transaction()` call tries a savepoint once per dialect instance. DuckDB rejects it with a parser error, which does not abort the outer transaction. From then on, nested calls run inside the outer transaction.
+> DuckDB 1.4.x through 2.0.x do **not** support `SAVEPOINT`. On a DuckDB connection, nested `tx.transaction()` calls run inside the outer transaction without trying a savepoint, because on DuckDB 2.0 the parser error would abort the outer transaction. A pg_duckdb client tries a savepoint once per dialect instance, since Postgres runs it.
 
 ### What Happens with Nested Transactions
 

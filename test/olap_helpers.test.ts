@@ -425,6 +425,54 @@ test('MotherDuck scan helpers support remote extension metadata functions', () =
   expect(duckLakeOptions.params).toEqual(['ducklake:md:metadata']);
 });
 
+test('MotherDuck scan helpers accept the functions MotherDuck overloads for DuckDB 2.0', () => {
+  const dialect = new DuckDBDialect();
+
+  const singleParquet = dialect.sqlToQuery(
+    motherDuckTableFunction(
+      'read_single_parquet_file',
+      ['s3://bucket/events.parquet'],
+      { mdRun: 'remote' }
+    )
+  );
+  const pageIndex = dialect.sqlToQuery(
+    motherDuckTableFunction('parquet_page_index', [
+      's3://bucket/events.parquet',
+    ])
+  );
+  const icebergFiles = dialect.sqlToQuery(
+    motherDuckTableFunction('iceberg_files', ['my_catalog.main.events'])
+  );
+
+  expect(singleParquet.sql).toContain(
+    'read_single_parquet_file($1, md_run = $2)'
+  );
+  expect(singleParquet.params).toEqual([
+    's3://bucket/events.parquet',
+    'remote',
+  ]);
+  expect(pageIndex.sql).toContain('parquet_page_index($1)');
+  expect(icebergFiles.sql).toContain('iceberg_files($1)');
+  expect(icebergFiles.params).toEqual(['my_catalog.main.events']);
+
+  for (const name of [
+    'read_single_csv_file',
+    'read_single_json_file',
+    'read_single_avro_file',
+    'iceberg_manifests',
+    'iceberg_schemas',
+    'iceberg_partition_specs',
+    'iceberg_history',
+    'iceberg_refs',
+    'iceberg_partitions',
+    'iceberg_scan_plan',
+  ] as const) {
+    expect(
+      dialect.sqlToQuery(motherDuckTableFunction(name, ['x'])).sql
+    ).toContain(`${name}($1)`);
+  }
+});
+
 test('MotherDuck scan helpers reject unsafe named parameters', () => {
   expect(() =>
     motherDuckTableFunction('read_parquet', ['s3://bucket/file.parquet'], {

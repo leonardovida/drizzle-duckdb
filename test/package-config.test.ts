@@ -37,6 +37,8 @@ describe('package.json configuration', () => {
       '>=1.5.4-r.1 <1.5.5',
       '>=1.5.5-r.1 <1.5.6',
       '>=1.5.6-r.1 <1.5.7',
+      '>=2.0.0-r.1 <2.0.1',
+      '>=2.0.1-r.1 <2.0.2',
     ];
 
     expect(range).toBeDefined();

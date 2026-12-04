@@ -230,7 +230,6 @@ describe('introspection kitchen sink', () => {
       'x: integer("x").default(sql`(1 + 2)`)',
       `v: varchar("v").default("5")`,
       `n: integer("n").default(-1)`,
-      `d: doublePrecision("d").default(1000.0)`,
       'big: bigint("big", { mode: \'bigint\' }).default(sql`9007199254740993`)',
       `dec: numeric("dec", { precision: 10, scale: 2 }).default("1.5")`,
       'tstz: duckDbTimestamp("tstz", { withTimezone: true }).default(sql`now()`)',
@@ -248,6 +247,10 @@ describe('introspection kitchen sink', () => {
     for (const fragment of expected) {
       expect(customSchemaTs).toContain(fragment);
     }
+    // DuckDB 1.x reports the default `1e3` as 1000.0, DuckDB 2.0 as written.
+    expect(customSchemaTs).toMatch(
+      /d: doublePrecision\("d"\)\.default\((?:1000\.0|1e3)\)/
+    );
 
     expect(pgTimeSchemaTs).toContain(
       `tstz: timestamp("tstz", { withTimezone: true }).defaultNow()`

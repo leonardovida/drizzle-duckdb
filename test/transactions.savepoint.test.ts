@@ -72,3 +72,26 @@ test('nested transaction success still commits work', async () => {
     { id: 2, note: 'inner' },
   ]);
 });
+
+test('a nested transaction on a DuckDB connection does not try a savepoint', async () => {
+  // On DuckDB 2.0 the parser error of a SAVEPOINT probe aborts the outer
+  // transaction, so the first nested call on a fresh dialect lost its writes.
+  const queries: string[] = [];
+  const freshDb = drizzle(connection, {
+    logger: { logQuery: (query) => queries.push(query) },
+  });
+
+  await freshDb.transaction(async (tx) => {
+    await tx.insert(transactions).values({ id: 1, note: 'outer' });
+    await tx.transaction(async (nested) => {
+      await nested.insert(transactions).values({ id: 2, note: 'inner' });
+    });
+  });
+
+  const rows = await db.select().from(transactions).orderBy(transactions.id);
+  expect(rows).toEqual([
+    { id: 1, note: 'outer' },
+    { id: 2, note: 'inner' },
+  ]);
+  expect(queries.filter((query) => /^\s*savepoint\b/i.test(query))).toEqual([]);
+});

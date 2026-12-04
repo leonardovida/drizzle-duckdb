@@ -159,14 +159,26 @@ describe('list, array and map values that cannot be bound as parameters', () => 
       .orderBy(lists.id);
     expect(rows).toEqual([{ nested: [[]] }, { nested: [[], [3, 4]] }]);
 
-    const detail = await db.execute<{ a: number; ts: bigint; b: string }>(
+    // DuckDB 2.0 quotes BLOB elements in a list cast to VARCHAR and 1.x does
+    // not, so compare the bytes instead of the text.
+    const detail = await db.execute<{
+      a: number;
+      ts: bigint;
+      b: string;
+      n: number;
+      empty: number;
+    }>(
       sql`select structs[1].a as a, epoch_us(structs[1].ts) as ts,
-        blobs::varchar as b from nested_lists where id = 1`
+        hex(blobs[1]) as b, len(blobs)::int as n,
+        octet_length(blobs[2])::int as empty
+        from nested_lists where id = 1`
     );
     expect(detail[0]).toEqual({
       a: 1,
       ts: instantMicros,
-      b: "[\\x01\\x02, '']",
+      b: '0102',
+      n: 2,
+      empty: 0,
     });
   });
 

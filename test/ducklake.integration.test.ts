@@ -12,6 +12,7 @@ import {
 } from '../src/ducklake.ts';
 import { motherDuckTableFunction } from '../src/motherduck.ts';
 import { createDuckDBConnectionPool } from '../src/pool.ts';
+import { duckDbVersionParts } from './utils.ts';
 
 async function canLoadDuckLake(): Promise<boolean> {
   const instance = await DuckDBInstance.create(':memory:');
@@ -265,6 +266,57 @@ describe.skipIf(!ducklakeAvailable)('DuckLake attach integration', () => {
       await db.close();
     }
   });
+
+  // The DuckLake extension for DuckDB 1.5.6 rejects newer_than and
+  // older_than. The one for DuckDB 2.0 accepts them.
+  test.skipIf(duckDbVersionParts()[0] < 2)(
+    'duckLakeMergeAdjacentFiles limits the merge to a time window',
+    async () => {
+      const db = await drizzle(':memory:', {
+        ducklake: {
+          catalog: join(directory, 'meta.ducklake'),
+          alias: 'lake',
+          attachOptions: {
+            dataPath: join(directory, 'data'),
+            dataInliningRowLimit: 0,
+          },
+        },
+      });
+
+      try {
+        await db.execute(sql`create table events (id integer)`);
+        for (const id of [1, 2, 3]) {
+          await db.execute(sql`insert into events values (${id})`);
+        }
+        const countFiles = async () => {
+          const [{ files }] = await db.execute<{ files: number }>(
+            sql`select count(*)::int as files from ducklake_list_files('lake', 'events')`
+          );
+          return files;
+        };
+
+        const day = 24 * 60 * 60 * 1000;
+        await db.execute(
+          sql`select * from ${duckLakeMergeAdjacentFiles('lake', {
+            table: 'events',
+            olderThan: new Date(Date.now() - day),
+          })}`
+        );
+        expect(await countFiles()).toBe(3);
+
+        await db.execute(
+          sql`select * from ${duckLakeMergeAdjacentFiles('lake', {
+            table: 'events',
+            newerThan: new Date(Date.now() - day),
+            olderThan: new Date(Date.now() + day),
+          })}`
+        );
+        expect(await countFiles()).toBe(1);
+      } finally {
+        await db.close();
+      }
+    }
+  );
 
   test('ducklake_table_changes reads row changes between snapshots', async () => {
     const db = await drizzle(':memory:', {

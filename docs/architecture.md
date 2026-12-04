@@ -21,7 +21,7 @@ A short map of the source tree for contributors.
 - `src/codecs.ts`: DuckDB codecs for drizzle-orm 1.0. They decode column values, reject `PgJson` and `PgJsonb` parameters, record which parameters bind to array columns, and cast `numeric()` columns to text inside nested relations.
 - `src/migrator.ts`: `migrate()`, which queues calls on the same database file or client before calling the dialect.
 - `src/instance-keys.ts`: records which database path each shared DuckDB instance points at, so `migrate()` can queue per database.
-- `src/session.ts`: `DuckDBSession` extends `PgAsyncSession`, and `DuckDBTransaction` and `DuckDBPreparedQuery` extend `PgAsyncTransaction` and `PgAsyncPreparedQuery`. Pins one pooled connection per transaction, probes savepoint support for nested transactions, checks string parameters for Postgres array literals, keeps `numeric()` columns as exact DECIMAL strings, and wires streaming, columnar fetch into `DuckDBPreparedQuery`. Each query is prepared for one run.
+- `src/session.ts`: `DuckDBSession` extends `PgAsyncSession`, and `DuckDBTransaction` and `DuckDBPreparedQuery` extend `PgAsyncTransaction` and `PgAsyncPreparedQuery`. Pins one pooled connection per transaction, probes savepoint support for nested transactions on pg_duckdb clients, checks string parameters for Postgres array literals, keeps `numeric()` columns as exact DECIMAL strings, and wires streaming, columnar fetch into `DuckDBPreparedQuery`. Each query is prepared for one run.
 - `src/select-builder.ts`: DuckDB select builder used by `db.select()`. Aliases duplicate column names and exposes subquery, CTE and view fields qualified by their alias.
 
 ## Client and Value Conversion
