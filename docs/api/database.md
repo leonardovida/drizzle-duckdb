@@ -212,7 +212,7 @@ await db.transaction(async (tx) => {
 
 > **Savepoint Limitation**
 >
-> DuckDB 1.4.x and 1.5.x do not support `SAVEPOINT`. Nested transactions reuse the outer transaction, and a rollback in a nested transaction aborts the entire transaction.
+> DuckDB (1.4.x through 2.0.x) does not support `SAVEPOINT`. Nested transactions reuse the outer transaction, and a rollback in a nested transaction aborts the entire transaction.
 
 A statement that fails inside the callback aborts the DuckDB transaction. If you catch it and continue, `db.transaction()` rolls back and rejects with `DuckDB aborted the transaction because a statement inside it failed. ...`, with the statement error as `cause`.
 
@@ -239,7 +239,7 @@ The transaction object `tx` also has `appendRows()`, `executeBatches()`, `execut
 
 Stream a query in chunks of row objects instead of materializing the whole result. `rowsPerChunk` defaults to 100,000. On a pool, one connection is held until the generator finishes.
 
-While the stream is open, its connection cannot run other queries. DuckDB would close the open result, so on a single connection or inside a transaction any other query throws `This connection is streaming a result from executeBatches()` until the loop finishes or breaks. On a pool outside a transaction, other queries run on other connections.
+While the stream is open, its connection cannot run other queries. DuckDB 1.x would close the open result and DuckDB 2.0 refuses the query, so on a single connection or inside a transaction any other query throws `This connection is streaming a result from executeBatches()` until the loop finishes or breaks. On a pool outside a transaction, other queries run on other connections.
 
 ```typescript
 for await (const chunk of db.executeBatches<{ id: number }>(

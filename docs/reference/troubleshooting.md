@@ -115,7 +115,7 @@ try {
 
 **Cause**: A statement inside the transaction failed and the callback caught the error. DuckDB aborts the whole transaction on a failed statement, so nothing can be committed. The original statement error is on `error.cause`.
 
-**Solution**: Rethrow the statement error, or catch it outside `db.transaction()`. Validate data before writing, or move the risky write into its own `db.transaction()`. Parser and catalog errors, such as a SQL typo or a missing table, do not abort the transaction.
+**Solution**: Rethrow the statement error, or catch it outside `db.transaction()`. Validate data before writing, or move the risky write into its own `db.transaction()`. On DuckDB 1.x, parser and catalog errors, such as a SQL typo or a missing table, do not abort the transaction. DuckDB 2.0 aborts it on those as well.
 
 ### "Transaction config is not supported by DuckDB, which has no SET TRANSACTION statement"
 

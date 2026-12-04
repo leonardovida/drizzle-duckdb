@@ -1,3 +1,4 @@
+import { version as duckDbVersion } from '@duckdb/node-api';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -50,4 +51,13 @@ export function writeMigrationFolders(
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'migration.sql'), sql);
   }
+}
+
+/** Major and minor version of the DuckDB library that node-api loaded. */
+export function duckDbVersionParts(): [major: number, minor: number] {
+  const [major = 0, minor = 0] = duckDbVersion()
+    .replace(/^v/, '')
+    .split('.')
+    .map(Number);
+  return [major, minor];
 }

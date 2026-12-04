@@ -163,6 +163,22 @@ await db.execute(sql`
 `);
 ```
 
+With a DuckDB 2.0.1 client, MotherDuck also runs these functions on the
+server: the single-file readers `read_single_parquet_file`,
+`read_single_csv_file`, `read_single_json_file` and `read_single_avro_file`,
+`parquet_page_index`, and the Iceberg metadata functions `iceberg_manifests`,
+`iceberg_schemas`, `iceberg_partition_specs`, `iceberg_history`, `iceberg_refs`,
+`iceberg_files`, `iceberg_partitions` and `iceberg_scan_plan`. DuckDB 1.x has
+none of them. The Iceberg functions take the name of a table in an Iceberg
+catalog attached through MotherDuck:
+
+```typescript
+const files = await db.execute(sql`
+  select file_path, record_count
+  from ${motherDuckTableFunction('iceberg_files', ['my_catalog.main.events'])}
+`);
+```
+
 `ducklake_table_changes` returns the rows inserted, deleted and updated in a
 DuckLake table between two snapshots. Each row carries `snapshot_id`,
 `rowid`, `change_type` (`insert`, `delete`, `update_preimage` or

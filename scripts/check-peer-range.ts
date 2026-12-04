@@ -12,7 +12,7 @@ const manifest = JSON.parse(await readFile('package.json', 'utf8')) as {
 };
 const range = manifest.peerDependencies[name]!;
 // The plain X.Y.Z comparator bounds the supported lines, for example
-// `>=1.4.4 <1.6.0`.
+// `>=1.4.4 <2.1.0`.
 const supported = range.split('||')[0]!.trim();
 
 const response = await fetch(`https://registry.npmjs.org/${name}`, {

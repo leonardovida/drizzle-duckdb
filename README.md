@@ -31,7 +31,7 @@ bun add @duckdbfan/drizzle-duckdb@next drizzle-orm@rc @duckdb/node-api
 | Requirement        | Supported versions                                                                  |
 | ------------------ | ----------------------------------------------------------------------------------- |
 | `drizzle-orm`      | 1.0.0-rc.5 to 1.0.0-rc.99, or 1.x from 1.0.0. npm snapshot builds do not match      |
-| `@duckdb/node-api` | 1.4.4 or newer, below 1.6.0, including `-r.N` builds such as `1.5.6-r.2`            |
+| `@duckdb/node-api` | 1.4.4 or newer, below 2.1.0, including `-r.N` builds such as `2.0.1-r.1`            |
 | Runtime            | Node.js 22 or newer, or Bun                                                         |
 
 ## Quick Start

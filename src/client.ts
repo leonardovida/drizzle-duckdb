@@ -155,7 +155,9 @@ async function readPreferredResult<T>({
   }
 }
 
-function isPgDuckClient(client: DuckDBExecutionClient): client is PgDuckClient {
+export function isPgDuckClient(
+  client: DuckDBExecutionClient
+): client is PgDuckClient {
   return typeof (client as PgDuckClient).query === 'function';
 }
 
@@ -166,8 +168,9 @@ function isNodeApiConnection(
 }
 
 /*
- * DuckDB closes a connection's open streaming result when the connection runs
- * another query, and node-api then reports a normal end of stream. Streams
+ * DuckDB 1.x closes a connection's open streaming result when the connection
+ * runs another query, and node-api then reports a normal end of stream.
+ * DuckDB 2.0 refuses the other query until the result is closed. Streams
  * mark their connection so any other query on it fails instead of cutting the
  * stream short. The same bookkeeping lets close() tell which connections have
  * a query in flight.
@@ -978,6 +981,8 @@ type StreamResultLike = ResultTypeMetadataLike &
   ResultChunksLike & {
     yieldRowsJs: () => AsyncIterable<unknown[][]>;
     yieldRowsJson?: () => AsyncIterable<unknown[][]>;
+    // node-api 2.0 results. 1.x results have no close method.
+    closeSync?: () => void;
     close?: () => Promise<void> | void;
     cancel?: () => Promise<void> | void;
   };
@@ -1027,6 +1032,12 @@ async function* yieldChunkRows(
 
 async function closeStreamResult(result: StreamResultLike): Promise<void> {
   try {
+    // On DuckDB 2.0 a streaming result that was not read to the end blocks
+    // its connection until it is closed.
+    if (typeof result.closeSync === 'function') {
+      result.closeSync();
+      return;
+    }
     if (typeof result.close === 'function') {
       await result.close();
       return;

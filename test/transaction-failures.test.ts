@@ -4,6 +4,7 @@ import { integer, pgTable, text } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
 import { drizzle, type DuckDBDatabase } from '../src/driver.ts';
 import type { PgDuckClient, PgDuckQueryConfig } from '../src/pgduck.ts';
+import { duckDbVersionParts } from './utils.ts';
 
 const people = pgTable('tx_failure_people', {
   id: integer('id').primaryKey(),
@@ -55,17 +56,46 @@ test('rejects when a caught statement failure aborted the transaction', async ()
   expect(await countPeople()).toBe(0);
 });
 
-test('commits when a caught failure left the transaction usable', async () => {
-  // DuckDB keeps the transaction open after catalog and parser errors.
-  await db.transaction(async (tx) => {
-    await tx.insert(people).values({ id: 1, name: 'Alice' });
-    await tx
-      .execute(sql`select * from tx_failure_missing_table`)
-      .catch(() => undefined);
-  });
+const [duckDbMajor] = duckDbVersionParts();
 
-  expect(await countPeople()).toBe(1);
-});
+test.skipIf(duckDbMajor >= 2)(
+  'commits when a caught failure left the transaction usable',
+  async () => {
+    // DuckDB 1.x keeps the transaction open after catalog and parser errors.
+    await db.transaction(async (tx) => {
+      await tx.insert(people).values({ id: 1, name: 'Alice' });
+      await tx
+        .execute(sql`select * from tx_failure_missing_table`)
+        .catch(() => undefined);
+    });
+
+    expect(await countPeople()).toBe(1);
+  }
+);
+
+test.skipIf(duckDbMajor < 2)(
+  'rejects when a caught catalog error aborted the transaction',
+  async () => {
+    // DuckDB 2.0 aborts the transaction on any failed statement, including
+    // catalog and parser errors.
+    const transaction = db.transaction(async (tx) => {
+      await tx.insert(people).values({ id: 1, name: 'Alice' });
+      await tx
+        .execute(sql`select * from tx_failure_missing_table`)
+        .catch(() => undefined);
+    });
+
+    await expect(transaction).rejects.toThrow(
+      /DuckDB aborted the transaction because a statement inside it failed/
+    );
+    await expect(transaction).rejects.toMatchObject({
+      cause: expect.objectContaining({
+        message: expect.stringMatching(/tx_failure_missing_table/),
+      }),
+    });
+    expect(await countPeople()).toBe(0);
+  }
+);
 
 test('surfaces commit failures instead of the follow-up rollback error', async () => {
   let releaseFirst!: () => void;
