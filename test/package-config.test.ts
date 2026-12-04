@@ -37,12 +37,29 @@ describe('package.json configuration', () => {
       '>=1.5.4-r.1 <1.5.5',
       '>=1.5.5-r.1 <1.5.6',
       '>=1.5.6-r.1 <1.5.7',
+      '>=2.0.1-r.1 <2.0.2',
     ];
 
     expect(range).toBeDefined();
     for (const releaseLine of supportedReleaseLines) {
       expect(range.split(' || ')).toContain(releaseLine);
     }
+  });
+
+  // MotherDuck rejects DuckDB 2.0.0 clients, so the 2.x line starts at 2.0.1.
+  test.each([
+    ['1.4.4-r.1', true],
+    ['1.5.6-r.2', true],
+    ['1.6.0', false],
+    ['2.0.0', false],
+    ['2.0.0-r.1', false],
+    ['2.0.1', true],
+    ['2.0.1-r.1', true],
+    ['2.0.2', true],
+    ['2.1.0', false],
+  ])('the @duckdb/node-api peer range accepts %s: %s', (version, accepted) => {
+    const range = packageJson.peerDependencies['@duckdb/node-api'];
+    expect(semver.satisfies(version, range)).toBe(accepted);
   });
 
   // npm snapshot builds such as 1.0.0-rc.4-5d5b77c sort above rc.5, because

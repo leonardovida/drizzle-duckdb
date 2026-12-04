@@ -163,6 +163,29 @@ await db.execute(sql`
 `);
 ```
 
+With a DuckDB 2.0.1 client, MotherDuck also overloads `parquet_page_index`,
+`read_single_parquet_file`, `read_single_csv_file`, `read_single_json_file`,
+`read_single_avro_file` and the Iceberg metadata functions `iceberg_manifests`,
+`iceberg_schemas`, `iceberg_partition_specs`, `iceberg_history`,
+`iceberg_refs`, `iceberg_files`, `iceberg_partitions` and `iceberg_scan_plan`.
+The Iceberg functions take a table of a MotherDuck-attached Iceberg catalog.
+`iceberg_scan_plan` accepts `row_filter` and `produce_sequence_number`:
+
+```typescript
+const plan = await db.execute(sql`
+  select *
+  from ${motherDuckTableFunction('iceberg_scan_plan', ['lake.main.events'], {
+    named: { row_filter: 'id > 100' },
+    mdRun: 'remote',
+  })}
+`);
+```
+
+The Iceberg table and schema property functions (`iceberg_table_properties`,
+`set_iceberg_table_properties`, `remove_iceberg_table_properties`, the matching
+`*_schema_properties` functions and `iceberg_load_table_response`) are allowed
+as well.
+
 `ducklake_table_changes` returns the rows inserted, deleted and updated in a
 DuckLake table between two snapshots. Each row carries `snapshot_id`,
 `rowid`, `change_type` (`insert`, `delete`, `update_preimage` or

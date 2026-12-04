@@ -19,7 +19,7 @@ This page documents known differences between Drizzle DuckDB and Drizzle's stand
 | Subqueries                           | Full    | Fields are qualified by the subquery alias                                                                                                         |
 | CTEs (WITH clauses)                  | Full    | Fields are qualified by the CTE name                                                                                                               |
 | Aggregations                         | Full    |                                                                                                                                                    |
-| Transactions                         | Partial | No savepoints in current 1.4.x/1.5.x builds (driver probes once, then falls back). Transaction config rejects                                      |
+| Transactions                         | Partial | No savepoints in DuckDB 1.x or 2.0 (nested calls reuse the outer transaction). Transaction config rejects                                          |
 | Concurrent queries                   | Partial | One query per connection. Use pooling for parallelism                                                                                              |
 | Prepared statements                  | Partial | Prepared on every run. No statement cache and no named statements                                                                                  |
 | JSON/JSONB columns                   | None    | Use `duckDbJson()` instead                                                                                                                         |
@@ -31,7 +31,7 @@ This page documents known differences between Drizzle DuckDB and Drizzle's stand
 
 ### No Savepoint Support
 
-DuckDB 1.4.x and 1.5.x currently reject `SAVEPOINT`, which means nested transactions behave differently. The driver attempts a savepoint once per dialect instance. After a syntax error, it marks savepoints unsupported and reuses the outer transaction for nested calls.
+DuckDB 1.x and 2.0 reject `SAVEPOINT`, which means nested transactions behave differently. On a DuckDB connection the driver reuses the outer transaction for nested calls without sending `SAVEPOINT`, since on DuckDB 2.0 the failed statement would abort the outer transaction. pg_duckdb clients speak Postgres, so there the driver tries a savepoint once per dialect instance and falls back after a syntax error.
 
 ```typescript
 // In Postgres: inner rollback only affects inner transaction
@@ -50,7 +50,7 @@ await db.transaction(async (tx) => {
 
 **Workaround:** Structure your code to avoid nested transactions, or handle rollback logic at the outer level. When a nested call fails, the driver marks the outer transaction for rollback.
 
-DuckDB also aborts the whole transaction when any statement fails. Catching the error does not keep earlier writes. Validate before writing, or run the risky write in its own `db.transaction()`. If a failed statement was caught inside the callback, `db.transaction()` rejects with `DuckDB aborted the transaction because a statement inside it failed. No changes were committed. ...` and the statement error as `cause`. Parser and catalog errors do not abort the transaction.
+DuckDB also aborts the whole transaction when any statement fails. Catching the error does not keep earlier writes. Validate before writing, or run the risky write in its own `db.transaction()`. If a failed statement was caught inside the callback, `db.transaction()` rejects with `DuckDB aborted the transaction because a statement inside it failed. No changes were committed. ...` and the statement error as `cause`. DuckDB 1.x keeps the transaction open after parser, binder and catalog errors. DuckDB 2.0 aborts it on every failed statement.
 
 ### Transaction Config Is Not Supported
 

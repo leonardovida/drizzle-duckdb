@@ -1,4 +1,7 @@
-import { DuckDBInstance } from '@duckdb/node-api';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DuckDBInstance, version as duckDbVersion } from '@duckdb/node-api';
 import type { DuckDBConnection } from '@duckdb/node-api';
 import { sql } from 'drizzle-orm';
 import {
@@ -424,6 +427,86 @@ test('MotherDuck scan helpers support remote extension metadata functions', () =
   expect(duckLakeOptions.sql).toContain('ducklake_options($1)');
   expect(duckLakeOptions.params).toEqual(['ducklake:md:metadata']);
 });
+
+test('MotherDuck scan helpers accept the DuckDB 2.0 overloads', () => {
+  const dialect = new DuckDBDialect();
+
+  const pageIndex = dialect.sqlToQuery(
+    motherDuckTableFunction('parquet_page_index', ['s3://bucket/a.parquet'], {
+      mdRun: 'remote',
+    })
+  );
+  expect(pageIndex.sql).toBe('parquet_page_index($1, md_run = $2)');
+  expect(pageIndex.params).toEqual(['s3://bucket/a.parquet', 'remote']);
+
+  const scanPlan = dialect.sqlToQuery(
+    motherDuckTableFunction('iceberg_scan_plan', ['my_catalog.main.events'], {
+      named: { row_filter: 'id > 10', produce_sequence_number: true },
+    })
+  );
+  expect(scanPlan.sql).toBe(
+    'iceberg_scan_plan($1, row_filter = $2, produce_sequence_number = $3)'
+  );
+  expect(scanPlan.params).toEqual(['my_catalog.main.events', 'id > 10', true]);
+
+  for (const name of [
+    'read_single_parquet_file',
+    'read_single_csv_file',
+    'read_single_json_file',
+    'read_single_avro_file',
+    'iceberg_manifests',
+    'iceberg_schemas',
+    'iceberg_partition_specs',
+    'iceberg_history',
+    'iceberg_refs',
+    'iceberg_files',
+    'iceberg_partitions',
+    'iceberg_table_properties',
+    'set_iceberg_table_properties',
+    'remove_iceberg_table_properties',
+    'iceberg_schema_properties',
+    'set_iceberg_schema_properties',
+    'remove_iceberg_schema_properties',
+    'iceberg_load_table_response',
+  ] as const) {
+    expect(dialect.sqlToQuery(motherDuckTableFunction(name, ['x'])).sql).toBe(
+      `${name}($1)`
+    );
+  }
+});
+
+const duckDbMajor = Number(duckDbVersion().replace(/^v/, '').split('.')[0]);
+
+test.skipIf(duckDbMajor < 2)(
+  'parquet_page_index and read_single_parquet_file run on a DuckDB 2.0 client',
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'drizzle-duckdb-pages-'));
+    const file = join(dir, 'pages.parquet');
+    try {
+      await db.execute(
+        sql`copy (select range as i from range(5)) to ${sql.raw(`'${file}'`)}`
+      );
+      const [count] = await db.execute<{ n: number }>(
+        sql`select count(*)::int as n from ${motherDuckTableFunction(
+          'read_single_parquet_file',
+          [file]
+        )}`
+      );
+      expect(count).toEqual({ n: 5 });
+      // DuckDB writes no page index for a file this small, so the scan binds
+      // and returns no rows.
+      const pages = await db.execute(
+        sql`select column_id, page_offset from ${motherDuckTableFunction(
+          'parquet_page_index',
+          [file]
+        )}`
+      );
+      expect(pages).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+);
 
 test('MotherDuck scan helpers reject unsafe named parameters', () => {
   expect(() =>
