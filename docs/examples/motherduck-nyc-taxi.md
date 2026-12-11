@@ -71,51 +71,45 @@ const pool = createDuckDBConnectionPool(instance, {
 const db = drizzle(pool);
 ```
 
-## Schema Definition
+## Choosing a sample
 
-Define a typed schema for the taxi data:
-
-```typescript
-import {
-  pgTable,
-  integer,
-  doublePrecision,
-  timestamp,
-} from 'drizzle-orm/pg-core';
-
-const taxiSample = pgTable('taxi_sample', {
-  vendorId: integer('vendorid'),
-  pickupTime: timestamp('tpep_pickup_datetime', { withTimezone: false }),
-  passengerCount: integer('passenger_count'),
-  tripDistance: doublePrecision('trip_distance'),
-  totalAmount: doublePrecision('total_amount'),
-  tipAmount: doublePrecision('tip_amount'),
-});
-```
-
-## Creating a View from Sample Data
-
-MotherDuck provides sample datasets. Create a view that limits the rows the later queries read:
+The example uses `sample_data.nyc.taxi` when available. Otherwise it reads the [NYC Taxi and Limousine Commission](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) yellow taxi Parquet file for November 2020 through MotherDuck. This requires access to the public file and leaves your database attachments unchanged.
 
 ```typescript
-// Create temp view from MotherDuck's sample_data.nyc.taxi
-await db.execute(sql`
-  CREATE OR REPLACE TEMP VIEW taxi_sample AS
-  SELECT
-    vendorid,
-    tpep_pickup_datetime,
-    passenger_count,
-    trip_distance,
-    total_amount,
-    tip_amount
-  FROM sample_data.nyc.taxi
-  LIMIT 100000
+import { sql } from 'drizzle-orm';
+import { motherDuckReadParquet } from '@duckdbfan/drizzle-duckdb';
+
+const [sample] = await db.execute(sql`
+  select 1 from information_schema.tables
+  where table_catalog = 'sample_data' and table_schema = 'nyc' and table_name = 'taxi'
+  limit 1
 `);
+const source = sample
+  ? sql`sample_data.nyc.taxi`
+  : motherDuckReadParquet(
+      'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2020-11.parquet',
+      { mdRun: 'remote' }
+    );
+// A subquery works on every pooled connection. A temporary view would
+// only be available to the connection that created it.
+const taxiSample = db
+  .select({
+    pickupTime: sql<Date>`tpep_pickup_datetime::timestamp`.as(
+      'tpep_pickup_datetime'
+    ),
+    passengerCount: sql<number | null>`passenger_count::integer`.as(
+      'passenger_count'
+    ),
+    tripDistance: sql<number>`trip_distance::double`.as('trip_distance'),
+    totalAmount: sql<number>`total_amount::double`.as('total_amount'),
+    tipAmount: sql<number>`tip_amount::double`.as('tip_amount'),
+  })
+  .from(source)
+  .limit(100_000)
+  .as('taxi_sample');
 ```
 
-{: .warning }
-
-> Temp views exist only on the connection that created them. On a pool, a later query can run on a different connection that has no `taxi_sample` view. The example runs these steps one at a time, so the pool reuses its single idle connection. For parallel queries, read the shared table directly, as shown in [Parallel Queries](#parallel-queries).
+Each query limits its own scan, so the exact sample can vary between queries.
 
 ## Type-Safe Queries
 
@@ -145,8 +139,6 @@ trips.forEach((t) => {
 Calculate statistics by passenger count:
 
 ```typescript
-import { sql } from 'drizzle-orm';
-
 const tipByPassengers = await db
   .select({
     passengers: taxiSample.passengerCount,
@@ -184,7 +176,7 @@ const distanceDistribution = await db.execute(sql`
       END as sort_order,
       total_amount,
       tip_amount
-    FROM taxi_sample
+    FROM ${taxiSample}
   )
   SELECT
     distance_range,
@@ -208,7 +200,7 @@ const hourlyPattern = await db.execute(sql`
     COUNT(*) as trip_count,
     AVG(trip_distance) as avg_distance,
     AVG(total_amount) as avg_fare
-  FROM taxi_sample
+  FROM ${taxiSample}
   GROUP BY 1
   ORDER BY 1
 `);
@@ -228,34 +220,30 @@ const summary = await db.execute(sql`
     AVG(trip_distance) as avg_distance,
     MAX(total_amount) as max_fare,
     PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY total_amount) as median_fare
-  FROM taxi_sample
+  FROM ${taxiSample}
 `);
 
 const stats = summary[0];
-console.log(`Median fare: $${stats.median_fare.toFixed(2)}`);
+console.log(`Median fare: $${Number(stats.median_fare).toFixed(2)}`);
 ```
 
 ## Parallel Queries
 
-`Promise.all` spreads queries across pooled connections. Each query reads the shared `sample_data.nyc.taxi` table through a `LIMIT` subquery instead of the temp view:
+`Promise.all` spreads the three queries across pooled connections. They all use the same subquery definition.
 
 ```typescript
-const sharedSample = sql`(
-  SELECT * FROM sample_data.nyc.taxi LIMIT 100000
-) AS taxi_sample`;
-
 const [hourly, distance, passengers] = await Promise.all([
   db.execute(sql`
     SELECT date_part('hour', tpep_pickup_datetime) as hour, COUNT(*) as trips
-    FROM ${sharedSample} GROUP BY 1 ORDER BY 1 LIMIT 5
+    FROM ${taxiSample} GROUP BY 1 ORDER BY 1 LIMIT 5
   `),
   db.execute(sql`
     SELECT CASE WHEN trip_distance < 5 THEN 'short' ELSE 'long' END as type, COUNT(*) as trips
-    FROM ${sharedSample} GROUP BY 1
+    FROM ${taxiSample} GROUP BY 1
   `),
   db.execute(sql`
     SELECT passenger_count, AVG(total_amount) as avg_fare
-    FROM ${sharedSample} GROUP BY 1 ORDER BY 1 LIMIT 5
+    FROM ${taxiSample} GROUP BY 1 ORDER BY 1 LIMIT 5
   `),
 ]);
 ```
@@ -312,8 +300,8 @@ NYC TAXI DATA ANALYSIS
 ## Key Takeaways
 
 1. **MotherDuck Connection**: Use `md:` prefix with authentication token
-2. **Sample Data**: MotherDuck provides `sample_data.nyc.taxi` for testing
-3. **Temp Views**: Create views to limit data, and remember they are per connection
+2. Use the sample share or a public Parquet file.
+3. Reuse typed subqueries across pooled connections.
 4. **Type Safety**: Schema definitions provide TypeScript inference
 5. **DuckDB Functions**: Raw SQL gives access to DuckDB's analytical functions
 

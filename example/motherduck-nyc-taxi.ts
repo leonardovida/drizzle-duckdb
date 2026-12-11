@@ -2,7 +2,7 @@
  * NYC Taxi Data Example - MotherDuck
  *
  * This example demonstrates @duckdbfan/drizzle-duckdb with MotherDuck cloud database,
- * querying NYC taxi sample data from MotherDuck's sample_data database.
+ * querying NYC taxi data from the sample share or the public NYC TLC file.
  *
  * Features demonstrated:
  * - Connecting to MotherDuck cloud database with connection pooling
@@ -19,24 +19,45 @@
  *   MOTHERDUCK_TOKEN=your_token bun run example/motherduck-nyc-taxi.ts
  */
 
-import { drizzle } from '../src/index.ts';
-import { sql } from 'drizzle-orm';
 import {
-  pgTable,
-  integer,
-  doublePrecision,
-  timestamp,
-} from 'drizzle-orm/pg-core';
+  drizzle,
+  motherDuckReadParquet,
+  type DuckDBDatabase,
+} from '../src/index.ts';
+import { sql } from 'drizzle-orm';
 
-// Define the taxi table schema for type-safe queries
-const taxiSample = pgTable('taxi_sample', {
-  vendorId: integer('vendorid'),
-  pickupTime: timestamp('tpep_pickup_datetime', { withTimezone: false }),
-  passengerCount: integer('passenger_count'),
-  tripDistance: doublePrecision('trip_distance'),
-  totalAmount: doublePrecision('total_amount'),
-  tipAmount: doublePrecision('tip_amount'),
-});
+// Some workspaces don't attach sample_data. Use the same month's public
+// yellow taxi file in that case, without changing the workspace's attachments.
+export async function taxiSampleQuery(db: DuckDBDatabase) {
+  const [sample] = await db.execute(sql`
+    select 1 from information_schema.tables
+    where table_catalog = 'sample_data' and table_schema = 'nyc' and table_name = 'taxi'
+    limit 1
+  `);
+  const source = sample
+    ? sql`sample_data.nyc.taxi`
+    : motherDuckReadParquet(
+        'https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2020-11.parquet',
+        { mdRun: 'remote' }
+      );
+  // A subquery works on every pooled connection. A temporary view would
+  // only be available to the connection that created it.
+  return db
+    .select({
+      pickupTime: sql<Date>`tpep_pickup_datetime::timestamp`.as(
+        'tpep_pickup_datetime'
+      ),
+      passengerCount: sql<number | null>`passenger_count::integer`.as(
+        'passenger_count'
+      ),
+      tripDistance: sql<number>`trip_distance::double`.as('trip_distance'),
+      totalAmount: sql<number>`total_amount::double`.as('total_amount'),
+      tipAmount: sql<number>`tip_amount::double`.as('tip_amount'),
+    })
+    .from(source)
+    .limit(100_000)
+    .as('taxi_sample');
+}
 
 async function main() {
   const motherDuckToken = process.env.MOTHERDUCK_TOKEN;
@@ -66,25 +87,7 @@ async function main() {
     console.log('NYC TAXI DATA ANALYSIS');
     console.log('='.repeat(60));
 
-    // Create a temp view from the sample data
-    // MotherDuck provides sample_data.nyc.taxi with NYC taxi trip records.
-    // Temp views exist only on the connection that created them. Steps 1-5
-    // run one at a time, so they reuse the single idle pooled connection.
-    // The parallel step (6) uses several connections, so it reads the shared
-    // table directly instead of the temp view.
-    console.log('\nCreating temp view from sample_data.nyc.taxi...\n');
-    await db.execute(sql`
-      CREATE OR REPLACE TEMP VIEW taxi_sample AS
-      SELECT
-        vendorid,
-        tpep_pickup_datetime,
-        passenger_count,
-        trip_distance,
-        total_amount,
-        tip_amount
-      FROM sample_data.nyc.taxi
-      LIMIT 100000
-    `);
+    const taxiSample = await taxiSampleQuery(db);
 
     // 1. Basic sample of trips using Drizzle query builder
     console.log('1. Sample of taxi trips (using Drizzle query builder):');
@@ -116,7 +119,7 @@ async function main() {
         passengers: taxiSample.passengerCount,
         avgFare: sql<number>`avg(${taxiSample.totalAmount})`,
         avgTip: sql<number>`avg(${taxiSample.tipAmount})`,
-        tripCount: sql<number>`count(*)`,
+        tripCount: sql<bigint>`count(*)`,
       })
       .from(taxiSample)
       .groupBy(taxiSample.passengerCount)
@@ -153,7 +156,7 @@ async function main() {
           END as sort_order,
           total_amount,
           tip_amount
-        FROM taxi_sample
+        FROM ${taxiSample}
       )
       SELECT
         distance_range,
@@ -166,7 +169,7 @@ async function main() {
     `);
 
     console.table(
-      distanceDistribution.map((row: any) => ({
+      distanceDistribution.map((row) => ({
         range: row.distance_range,
         trips: Number(row.trip_count).toLocaleString(),
         avgFare: '$' + Number(row.avg_fare).toFixed(2),
@@ -182,13 +185,13 @@ async function main() {
         COUNT(*) as trip_count,
         AVG(trip_distance) as avg_distance,
         AVG(total_amount) as avg_fare
-      FROM taxi_sample
+      FROM ${taxiSample}
       GROUP BY 1
       ORDER BY 1
     `);
 
     console.table(
-      hourlyPattern.map((row: any) => ({
+      hourlyPattern.map((row) => ({
         hour: String(Number(row.hour)).padStart(2, '0') + ':00',
         trips: Number(row.trip_count).toLocaleString(),
         avgDistance: Number(row.avg_distance).toFixed(2) + ' mi',
@@ -207,10 +210,10 @@ async function main() {
         AVG(trip_distance) as avg_distance,
         MAX(total_amount) as max_fare,
         PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY total_amount) as median_fare
-      FROM taxi_sample
+      FROM ${taxiSample}
     `);
 
-    const stats = summary[0] as any;
+    const stats = summary[0]!;
     console.log(
       `  Total trips:     ${Number(stats.total_trips).toLocaleString()}`
     );
@@ -226,26 +229,20 @@ async function main() {
     console.log(`  Max fare:        $${Number(stats.max_fare).toFixed(2)}`);
 
     // 6. Demonstrate parallel queries with connection pool
-    // Each query may run on a different pooled connection, so read the shared
-    // sample table through a LIMIT subquery instead of the per-connection
-    // temp view.
-    console.log('\n6. Running parallel queries (pool advantage):');
-    const sharedSample = sql`(
-      SELECT * FROM sample_data.nyc.taxi LIMIT 100000
-    ) AS taxi_sample`;
+    console.log('\n6. Running parallel queries:');
     const parallelStart = performance.now();
     const [hourly, distance, passengers] = await Promise.all([
       db.execute(sql`
         SELECT date_part('hour', tpep_pickup_datetime) as hour, COUNT(*) as trips
-        FROM ${sharedSample} GROUP BY 1 ORDER BY 1 LIMIT 5
+        FROM ${taxiSample} GROUP BY 1 ORDER BY 1 LIMIT 5
       `),
       db.execute(sql`
         SELECT CASE WHEN trip_distance < 5 THEN 'short' ELSE 'long' END as type, COUNT(*) as trips
-        FROM ${sharedSample} GROUP BY 1
+        FROM ${taxiSample} GROUP BY 1
       `),
       db.execute(sql`
         SELECT passenger_count, AVG(total_amount) as avg_fare
-        FROM ${sharedSample} GROUP BY 1 ORDER BY 1 LIMIT 5
+        FROM ${taxiSample} GROUP BY 1 ORDER BY 1 LIMIT 5
       `),
     ]);
     const parallelTime = performance.now() - parallelStart;
@@ -266,4 +263,9 @@ async function main() {
   }
 }
 
-main().catch(console.error);
+if (import.meta.main) {
+  main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

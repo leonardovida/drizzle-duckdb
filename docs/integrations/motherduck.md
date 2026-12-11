@@ -65,7 +65,24 @@ Some behavior depends on the client line:
 
 - DuckDB 2.0 aborts a transaction on every failed statement. DuckDB 1.x keeps it open after parser, binder and catalog errors. See [Transactions]({{ '/core/transactions' | relative_url }}).
 - The 2.0 table function overloads in `motherDuckTableFunction()`, such as `parquet_page_index`, the `read_single_*_file` readers and the newer Iceberg metadata functions, need a 2.0.1 client.
-- MotherDuck does not support DuckLake 1.1, triggers or nested schemas yet.
+- Use a 2.0.1 client for `TIMESTAMPTZ_NS`. Older clients can report these columns as `UNKNOWN`.
+
+### Storage and triggers
+
+The [December 10 release](https://motherduck.com/docs/about-motherduck/release-notes/#december-10-2026) enables DuckDB 2.0 storage and DuckLake 1.1. MotherDuck upgrades existing DuckLake catalogs automatically. New writes use the new DuckDB storage format. Existing data keeps its format until rewritten.
+
+Use `db.execute()` or a SQL migration to create a [trigger](https://motherduck.com/docs/sql-reference/motherduck-sql-reference/create-trigger/). For example, given an `orders` table and an `order_log(order_id)` table, record every inserted ID with the following statement.
+
+```typescript
+await db.execute(sql`
+  create trigger log_order after insert on orders
+  for each row insert into order_log values (new.id)
+`);
+```
+
+The trigger writes in the same transaction as the insert. Rolling back the transaction also rolls back the log entries. Schema introspection does not generate triggers, so keep their definitions in migrations.
+
+The release also adds field-level scans and filter pushdown for newly written `VARIANT` data. Views and macros can use data-modifying CTEs and `NEAREST BY` joins. MotherDuck still excludes nested schemas and the Quack protocol.
 
 ### Bound the Connection Time
 
@@ -122,7 +139,7 @@ const results = await db.execute(sql`
 
 ## Querying Sample Data
 
-MotherDuck provides sample datasets. Here's an example querying the NYC taxi dataset:
+If your workspace has the `sample_data` share attached, query NYC taxi trips directly. The [runnable example]({{ '/examples/motherduck-nyc-taxi' | relative_url }}) also works without the share.
 
 ```typescript
 import { DuckDBInstance } from '@duckdb/node-api';
@@ -138,19 +155,20 @@ const db = drizzle(connection);
 // Query the sample NYC taxi data
 const trips = await db.execute(sql`
   SELECT
-    pickup_datetime,
-    dropoff_datetime,
+    tpep_pickup_datetime,
+    tpep_dropoff_datetime,
     passenger_count,
     trip_distance,
     total_amount
   FROM sample_data.nyc.taxi
-  WHERE pickup_datetime >= '2019-01-01'
+  WHERE tpep_pickup_datetime >= '2019-01-01'
   LIMIT 10
 `);
 
 console.log(trips);
 
 connection.closeSync();
+instance.closeSync();
 ```
 
 ## Schema Introspection
