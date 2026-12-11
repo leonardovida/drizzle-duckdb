@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { entityKind, is } from 'drizzle-orm/entity';
 import type { Logger } from 'drizzle-orm/logger';
 import { NoopLogger } from 'drizzle-orm/logger';
-import { getTableConfig } from 'drizzle-orm/pg-core';
+import { getTableName, getTableSchema } from 'drizzle-orm/table';
+import { getTableColumns } from 'drizzle-orm/utils';
 import type { PgColumn, PgTable } from 'drizzle-orm/pg-core';
 import {
   PgAsyncPreparedQuery,
@@ -29,14 +30,10 @@ import {
 import type { WithSubquery } from 'drizzle-orm/subquery';
 import { Column } from 'drizzle-orm/column';
 import type { Assume } from 'drizzle-orm/utils';
-import type {
-  WithCacheConfig,
-  QueryMetadata,
-} from 'drizzle-orm/cache/core/types';
 import { skipQuotedOrComment } from './sql/array-bounds-text.ts';
 import { resolveFieldDecoder } from './sql/result-mapper.ts';
 import { TransactionRollbackError } from 'drizzle-orm/errors';
-import type { ParamKind } from './codecs.ts';
+import type { ParamKinds } from './codecs.ts';
 import type { DuckDBDialect } from './dialect.ts';
 import { mapperFieldsOf, paramKindsOf } from './dialect.ts';
 import type {
@@ -199,36 +196,17 @@ function assertNoTransactionConfig(config: unknown): void {
 }
 
 /**
- * Params bound to a non-array column must keep their string value even when
- * it looks like a Postgres array literal, for example `{}` in a text column
- * or a braced UUID in a uuid column. Params without a column are coerced.
- */
-function getScalarParamIndexes(
-  kinds: ReadonlyMap<number, ParamKind> | undefined
-): Set<number> | undefined {
-  let indexes: Set<number> | undefined;
-  for (const [index, kind] of kinds ?? []) {
-    if (kind === 'scalar') {
-      indexes ??= new Set();
-      indexes.add(index);
-    }
-  }
-  return indexes;
-}
-
-/**
  * An empty array has no item type to bind a list with. DuckDB casts the
  * string '[]' to an empty list of the column type instead, so params bound to
  * a pg-core array column bind their empty array that way.
  */
 function bindEmptyArrays(
   values: unknown[],
-  kinds: ReadonlyMap<number, ParamKind> | undefined
+  kinds: ParamKinds | undefined
 ): unknown[] {
-  if (!kinds) return values;
+  if (!kinds?.arrays) return values;
   let result = values;
-  for (const [index, kind] of kinds) {
-    if (kind !== 'array') continue;
+  for (const index of kinds.arrays) {
     const value = values[index];
     if (value !== '{}' && !(Array.isArray(value) && value.length === 0)) {
       continue;
@@ -307,11 +285,38 @@ function prepareQueryParams({
 /** A `$n` parameter reference at the regex's lastIndex. */
 const PARAM_REFERENCE = /\$(\d+)/y;
 
+/** Rewrite positional parameters only in SQL, leaving quoted text and comments intact. */
+function rewriteParamReferences(
+  query: string,
+  replace: (index: number) => string
+): string {
+  let text = '';
+  let copied = 0;
+  for (let i = 0; i < query.length;) {
+    const skipped = skipQuotedOrComment(query, i);
+    if (skipped !== i) {
+      i = skipped;
+      continue;
+    }
+    if (query[i] === '$') {
+      PARAM_REFERENCE.lastIndex = i;
+      const match = PARAM_REFERENCE.exec(query);
+      if (match) {
+        text += query.slice(copied, i) + replace(Number(match[1]) - 1);
+        i += match[0].length;
+        copied = i;
+        continue;
+      }
+    }
+    i++;
+  }
+  return text + query.slice(copied);
+}
+
 /**
- * Column encoders such as `duckDbStruct` return SQL literals, because node-api
- * cannot bind those values. Drizzle inlines them when it builds a query, but
- * values filled in for `sql.placeholder()` arrive after that. Splice such
- * values into the statement text and renumber the remaining parameters.
+ * A prepared placeholder's encoder can return SQL after Drizzle has already
+ * numbered the statement's parameters. Splice the expression in once, keeping
+ * its data bound separately and shifting the following indexes accordingly.
  */
 function inlineSqlParams(
   dialect: DuckDBDialect,
@@ -323,65 +328,40 @@ function inlineSqlParams(
   params: unknown[];
   scalarParamIndexes: ReadonlySet<number> | undefined;
 } {
-  if (!params.some((param) => is(param, SQL))) {
+  if (!params.some((param) => typeof param === 'object' && is(param, SQL))) {
     return { queryString, params, scalarParamIndexes };
   }
 
-  const inlined = params.map((param) => {
-    if (!is(param, SQL)) return undefined;
-    const rendered = dialect.sqlToQuery(param);
-    if (rendered.params.length > 0) {
-      throw new Error(
-        'A sql.placeholder() value was encoded to SQL with its own parameters, which cannot be inlined. Pass the value directly instead of through a placeholder.'
-      );
-    }
-    return rendered.sql;
-  });
   const remaining: unknown[] = [];
-  const newIndexes = params.map((param, index) => {
-    if (inlined[index] !== undefined) return -1;
-    remaining.push(param);
-    return remaining.length - 1;
+  const scalars = new Set<number>();
+  const replacements = params.map((param, index) => {
+    const offset = remaining.length;
+    if (!is(param, SQL)) {
+      if (scalarParamIndexes?.has(index)) scalars.add(offset);
+      remaining.push(param);
+      return `$${offset + 1}`;
+    }
+    const rendered = dialect.sqlToQuery(param);
+    const kinds = paramKindsOf(rendered);
+    const values = bindEmptyArrays(rendered.params, kinds);
+    for (let i = 0; i < values.length; i++) {
+      if (kinds?.scalars?.has(i)) scalars.add(offset + i);
+      remaining.push(values[i]);
+    }
+    const expression =
+      offset && values.length
+        ? rewriteParamReferences(rendered.sql, (i) => `$${offset + i + 1}`)
+        : rendered.sql;
+    return `(${expression})`;
   });
 
-  let text = '';
-  for (let i = 0; i < queryString.length;) {
-    const skipped = skipQuotedOrComment(queryString, i);
-    if (skipped !== i) {
-      text += queryString.slice(i, skipped);
-      i = skipped;
-      continue;
-    }
-    let match: RegExpExecArray | null = null;
-    if (queryString[i] === '$') {
-      PARAM_REFERENCE.lastIndex = i;
-      match = PARAM_REFERENCE.exec(queryString);
-    }
-    if (!match) {
-      text += queryString[i];
-      i += 1;
-      continue;
-    }
-    const index = Number(match[1]) - 1;
-    const literal = inlined[index];
-    text +=
-      literal !== undefined
-        ? `(${literal})`
-        : `$${(newIndexes[index] ?? index) + 1}`;
-    i += match[0].length;
-  }
-
-  const remappedScalars = scalarParamIndexes
-    ? new Set(
-        [...scalarParamIndexes]
-          .map((index) => newIndexes[index] ?? -1)
-          .filter((index) => index >= 0)
-      )
-    : undefined;
   return {
-    queryString: text,
+    queryString: rewriteParamReferences(
+      queryString,
+      (i) => replacements[i] ?? `$${i + 1}`
+    ),
     params: remaining,
-    scalarParamIndexes: remappedScalars,
+    scalarParamIndexes: scalars,
   };
 }
 
@@ -390,7 +370,7 @@ type QueryMode = 'arrays' | 'objects' | 'raw';
 interface DuckDBPreparedQueryOptions {
   rejectStringArrayLiterals: boolean;
   warnOnStringArrayLiteral?: (sql: string) => void;
-  paramKinds?: ReadonlyMap<number, ParamKind>;
+  paramKinds?: ParamKinds;
   onStatementError?: (error: unknown) => void;
   decimalMode?: 'number' | 'string';
   waitForTransactions: boolean;
@@ -410,20 +390,24 @@ export class DuckDBPreparedQuery<
     private rowsMapper: ((rows: unknown[]) => unknown) | undefined,
     logger: Logger,
     private duckOptions: DuckDBPreparedQueryOptions,
-    queryMetadata?: QueryMetadata,
-    cacheConfig?: WithCacheConfig
+    _queryMetadata?: unknown,
+    _cacheConfig?: unknown
   ) {
-    super(
-      (params) => this.run(query.sql, params ?? []),
+    // Drizzle rc.6 removed the three cache arguments after logger. This
+    // driver never installs a Drizzle cache. undefined in slot six also
+    // leaves rc.6's paramsInErrors disabled, and JS ignores trailing args.
+    const args = [
+      (params?: unknown[]) => this.run(query.sql, params ?? []),
       query,
       rowsMapper,
       queryMode,
       logger,
       undefined,
-      queryMetadata,
-      cacheConfig,
-      false
-    );
+      undefined,
+      undefined,
+      false,
+    ];
+    super(...(args as ConstructorParameters<typeof PgAsyncPreparedQuery>));
   }
 
   /**
@@ -442,9 +426,6 @@ export class DuckDBPreparedQuery<
     }
   }
 
-  // The param kinds of a prepared query do not change between executions.
-  private scalarParamIndexes: Set<number> | undefined | null = null;
-
   private async executeQuery(
     placeholderValues: Record<string, unknown>
   ): Promise<unknown> {
@@ -452,10 +433,12 @@ export class DuckDBPreparedQuery<
     if (options.waitForTransactions) {
       await waitForOpenTransaction(this.client);
     }
-    if (this.scalarParamIndexes === null) {
-      this.scalarParamIndexes = getScalarParamIndexes(options.paramKinds);
+    if (this.query.params.length === 0) {
+      const params: unknown[] = [];
+      this.logger.logQuery(this.query.sql, params);
+      const rows = await this.run(this.query.sql, params);
+      return this.rowsMapper ? this.rowsMapper(rows) : rows;
     }
-    const scalarParamIndexes = this.scalarParamIndexes;
     const filled = inlineSqlParams(
       this.dialect,
       this.query.sql,
@@ -463,7 +446,7 @@ export class DuckDBPreparedQuery<
         fillPlaceholders(this.query.params, placeholderValues),
         options.paramKinds
       ),
-      scalarParamIndexes
+      options.paramKinds?.scalars
     );
     const params = prepareQueryParams({
       logger: this.logger,
@@ -553,8 +536,8 @@ export class DuckDBSession<
     mode: QueryMode,
     name: string | boolean,
     mapper?: (rows: any[]) => any,
-    queryMetadata?: QueryMetadata,
-    cacheConfig?: WithCacheConfig
+    _queryMetadata?: unknown,
+    _cacheConfig?: unknown
   ): DuckDBPreparedQuery<T> {
     void name; // DuckDB doesn't support prepared statement names but the signature must match.
     return new DuckDBPreparedQuery<T>(
@@ -577,9 +560,7 @@ export class DuckDBSession<
         decimalMode: this.options.decimalMode,
         waitForTransactions: this.waitsForTransactions(),
         dateParams: this.options.dateParams,
-      },
-      queryMetadata,
-      cacheConfig
+      }
     );
   }
 
@@ -784,7 +765,7 @@ export class DuckDBSession<
       params: bindEmptyArrays(builtQuery.params, kinds),
       rejectStringArrayLiterals: this.rejectStringArrayLiterals,
       warnOnStringArrayLiteral: this.warnOnStringArrayLiteral,
-      scalarParamIndexes: getScalarParamIndexes(kinds),
+      scalarParamIndexes: kinds?.scalars,
     });
     return { sql: builtQuery.sql, params };
   }
@@ -897,15 +878,13 @@ export class DuckDBSession<
     if (rows.length === 0) {
       return 0;
     }
-    const { name, schema, columns } = getTableConfig(table);
-    // Row objects use the table's property keys, as db.insert() does.
-    const keyOf = new Map<PgColumn, string>();
-    for (const [key, column] of Object.entries(
-      table as unknown as Record<string, PgColumn>
-    )) {
-      keyOf.set(column, key);
+    const name = getTableName(table);
+    const schema = getTableSchema(table);
+    // Read column keys without constructing unrelated indexes and constraints.
+    const byName = new Map<string, { column: PgColumn; key: string }>();
+    for (const [key, column] of Object.entries(getTableColumns(table))) {
+      byName.set(column.name, { column, key });
     }
-    const byName = new Map(columns.map((column) => [column.name, column]));
 
     if (this.waitsForTransactions()) {
       await waitForOpenTransaction(this.client);
@@ -917,25 +896,21 @@ export class DuckDBSession<
         rows.length,
         (columnNames) => {
           const known = new Set(columnNames);
-          for (const column of columns) {
-            if (!known.has(column.name)) {
+          for (const columnName of byName.keys()) {
+            if (!known.has(columnName)) {
               throw new Error(
-                `appendRows(): column "${column.name}" is not a column of table "${name}".`
+                `appendRows(): column "${columnName}" is not a column of table "${name}".`
               );
             }
           }
-          const plan = columnNames.map((columnName) => {
-            const column = byName.get(columnName);
-            return column
-              ? { column, key: keyOf.get(column) ?? column.name }
-              : undefined;
-          });
+          const plan = columnNames.map((columnName) => byName.get(columnName));
           return (rowIndex, columnIndex) => {
             const entry = plan[columnIndex];
             // Columns the Drizzle table does not declare take their default.
             if (!entry) return APPEND_DEFAULT;
             const { column, key } = entry;
-            let value = (rows[rowIndex] as Record<string, unknown>)[key];
+            const row = rows[rowIndex]!;
+            let value = Object.hasOwn(row, key) ? row[key] : undefined;
             if (value === undefined) {
               if (column.defaultFn !== undefined) {
                 value = column.defaultFn();
@@ -946,15 +921,15 @@ export class DuckDBSession<
               }
             }
             if (value === null) return null;
-            if (is(value, SQL)) {
+            if (typeof value === 'object' && is(value, SQL)) {
               throw new Error(
                 `appendRows(): column "${column.name}" got a SQL expression, which the appender cannot evaluate. Use db.insert() for such rows.`
               );
             }
             const driverValue = column.mapToDriverValue(value);
-            if (is(driverValue, SQL)) {
+            if (typeof driverValue === 'object' && is(driverValue, SQL)) {
               throw new Error(
-                `appendRows(): column "${column.name}" encodes this value as a SQL literal (a struct, union, empty list, or a list of objects or blobs), which the appender cannot take. Use db.insert() for such rows.`
+                `appendRows(): column "${column.name}" encodes this value as a SQL literal (a struct, union, variant, empty list, or a list of objects or blobs), which the appender cannot take. Use db.insert() for such rows.`
               );
             }
             return driverValue;

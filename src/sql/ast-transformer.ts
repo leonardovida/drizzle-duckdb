@@ -21,7 +21,8 @@
  * - Early exit when no transformation is required
  */
 
-import nodeSqlParser from 'node-sql-parser';
+// The full entry point loads every SQL grammar, even for an in-memory SELECT.
+import nodeSqlParser from 'node-sql-parser/build/postgresql.js';
 const { Parser } = nodeSqlParser;
 import type { AST } from 'node-sql-parser';
 
@@ -48,8 +49,16 @@ const CACHE_SIZE = 500;
 // Larger statements are transformed but not kept, so the cache cannot hold
 // hundreds of multi-megabyte strings.
 const MAX_CACHED_QUERY_LENGTH = 64 * 1024;
-const transformCache = new Map<string, TransformResult>();
-const conservativeTransformCache = new Map<string, TransformResult>();
+class TransformCache extends Map<string, TransformResult> {
+  newest?: string;
+
+  override clear(): void {
+    this.newest = undefined;
+    super.clear();
+  }
+}
+const transformCache = new TransformCache();
+const conservativeTransformCache = new TransformCache();
 
 function getCachedOrTransform(
   query: string,
@@ -58,9 +67,11 @@ function getCachedOrTransform(
 ): TransformResult {
   const cached = cache.get(query);
   if (cached) {
-    // Move to end for LRU behavior
-    cache.delete(query);
-    cache.set(query, cached);
+    if (cache.newest !== query) {
+      cache.delete(query);
+      cache.set(query, cached);
+      cache.newest = query;
+    }
     return cached;
   }
 
@@ -76,6 +87,7 @@ function getCachedOrTransform(
     }
   }
   cache.set(query, result);
+  cache.newest = query;
 
   return result;
 }
@@ -352,6 +364,20 @@ export function transformSQL(
   return getCachedOrTransform(
     query,
     () => {
+      // When bounds are the only rewrite, preserve the surrounding SQL
+      // byte-for-byte. Keep the AST for other dimension spellings (e.g. 01)
+      // and statements that also need structural rewrites.
+      if (
+        needsArrayTransform &&
+        !needsJoinTransform &&
+        !needsUnionTransform &&
+        !needsGenerateSeriesTransform
+      ) {
+        const rewritten = rewriteArrayBoundsText(query);
+        if (rewritten !== query && !ARRAY_BOUNDS_PATTERN.test(rewritten)) {
+          return { sql: rewritten, transformed: true };
+        }
+      }
       const result = transformWithAst(query, {
         needsArrayTransform,
         needsJoinTransform,

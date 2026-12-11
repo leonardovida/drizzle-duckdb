@@ -56,6 +56,8 @@ const SIMPLE_TYPE_NAMES = new Set([
   'STRING',
   'UUID',
   'JSON',
+  'VARIANT',
+  'TIMESTAMPTZ_NS',
   'INET',
   'INTERVAL',
   'BLOB',
@@ -1457,6 +1459,11 @@ function mapDuckDbType(
     };
   }
 
+  if (upper === 'VARIANT') {
+    imports.local.add('duckDbVariant');
+    return { builder: `duckDbVariant(${columnName(column.name)})` };
+  }
+
   if (upper === 'JSON') {
     if (options.mapJsonAsDuckDbJson) {
       imports.local.add('duckDbJson');
@@ -1570,6 +1577,7 @@ function mapDuckDbType(
   }
 
   if (
+    upper === 'TIMESTAMPTZ_NS' ||
     upper === 'TIMESTAMP_NS' ||
     upper === 'TIMESTAMP_MS' ||
     upper === 'TIMESTAMP_S'
@@ -1578,7 +1586,7 @@ function mapDuckDbType(
     return {
       builder: `duckDbTimestamp(${columnName(
         column.name
-      )}, { duckDbType: ${JSON.stringify(upper)} })`,
+      )}, { duckDbType: ${JSON.stringify(upper)}${upper === 'TIMESTAMPTZ_NS' ? ', mode: "string"' : ''} })`,
       defaultLiterals: STRING_DEFAULTS,
     };
   }
@@ -1648,7 +1656,7 @@ function mapDuckDbType(
 
   // Fallback: keep as text to avoid runtime failures, with a comment naming
   // the original type. DuckDB returns these values as buffers, bigints,
-  // numbers or objects (BIT, BIGNUM, VARIANT, GEOMETRY), so the value type is
+  // numbers or objects (BIT, BIGNUM, GEOMETRY), so the value type is
   // unknown rather than string.
   imports.pgCore.add('text');
   return {

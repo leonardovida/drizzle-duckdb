@@ -143,15 +143,20 @@ function resolveDuration(
   return value;
 }
 
-export function createDuckDBConnectionPool(
-  instance: DuckDBInstance,
-  options: DuckDBConnectionPoolOptions = {}
-): DuckDBConnectionPool & {
+/** Native leases expose DuckDB's query API without narrowing a pg client union. */
+export interface DuckDBNativeConnectionPool extends DuckDBConnectionPool {
   size: number;
+  acquire(): Promise<DuckDBConnection>;
+  release(connection: DuckDBExecutionClient): Promise<void>;
   close(): Promise<void>;
   discard(connection: DuckDBExecutionClient): Promise<void>;
   stats(): DuckDBPoolStats;
-} {
+}
+
+export function createDuckDBConnectionPool(
+  instance: DuckDBInstance,
+  options: DuckDBConnectionPoolOptions = {}
+): DuckDBNativeConnectionPool {
   const size = resolveSize(options.size);
   const acquireTimeout = resolveAcquireTimeout(options.acquireTimeout);
   const maxWaitingRequests = resolveMaxWaitingRequests(
@@ -521,7 +526,8 @@ export function createDuckDBConnectionPool(
     serveWaiters();
   };
 
-  const close = async (): Promise<void> => {
+  let closing: Promise<void> | undefined;
+  const closeConnections = async (): Promise<void> => {
     closed = true;
 
     // Clear all waiting requests with their timeouts
@@ -562,7 +568,9 @@ export function createDuckDBConnectionPool(
     acquire,
     release,
     discard,
-    close,
+    // Once the first close removes idle and leased connections from the
+    // pool, later callers still need to wait for their disconnects.
+    close: () => (closing ??= closeConnections()),
     size,
     stats: () => ({
       size,

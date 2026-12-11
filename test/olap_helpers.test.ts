@@ -23,6 +23,7 @@ import {
   lanceVectorSearch,
   lead,
   median,
+  motherDuckReadAvro,
   motherDuckReadCsvAuto,
   motherDuckReadJsonAuto,
   motherDuckReadParquet,
@@ -524,6 +525,34 @@ test('MotherDuck scan helpers reject invalid md_run modes', () => {
       mdRun: 'remote); drop table t; --' as 'remote',
     }).getSQL()
   ).toThrow('Invalid MotherDuck mdRun mode');
+});
+
+test('Avro accepts a list of files as one parameter and rejects conflicting options', () => {
+  const paths = ['s3://bucket/one.avro', "s3://bucket/two's.avro"] as const;
+  const query = new DuckDBDialect().sqlToQuery(
+    motherDuckReadAvro(paths, {
+      named: { filename: true },
+      mdRun: 'remote',
+    })
+  );
+  expect(query.sql).toBe('read_avro($1, filename = $2, md_run = $3)');
+  expect(query.params).toEqual([paths, true, 'remote']);
+  expect(() =>
+    motherDuckReadAvro(paths, {
+      named: { MD_RUN: 'local' },
+      mdRun: 'remote',
+    })
+  ).toThrow(/duplicate.*MD_RUN/i);
+  expect(() =>
+    motherDuckReadAvro(paths, {
+      named: { filename: true, FILENAME: false },
+    })
+  ).toThrow(/duplicate.*filename/i);
+  expect(() =>
+    motherDuckTableFunction('ducklake_table_changes', [], {
+      mdRun: 'remote',
+    })
+  ).toThrow(/does not accept md_run/);
 });
 
 test('OlapBuilder throws when from() not called', () => {

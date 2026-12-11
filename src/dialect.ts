@@ -20,7 +20,7 @@ import {
   DuckDBCodecsCollection,
   duckDbCodecs,
   recordParamKinds,
-  type ParamKind,
+  type ParamKinds,
 } from './codecs.ts';
 import { normalizeMigrationConfig } from './migration-config.ts';
 import { transformSQL } from './sql/ast-transformer.ts';
@@ -43,12 +43,10 @@ const enum SavepointSupport {
  * Kinds of the params of each query rendered by the dialect, keyed by the
  * Query object, so sessions can tell column params from untyped ones.
  */
-const queryParamKinds = new WeakMap<object, ReadonlyMap<number, ParamKind>>();
+const queryParamKinds = new WeakMap<object, ParamKinds>();
 
 /** @internal */
-export function paramKindsOf(
-  query: object
-): ReadonlyMap<number, ParamKind> | undefined {
+export function paramKindsOf(query: object): ParamKinds | undefined {
   return queryParamKinds.get(query);
 }
 
@@ -638,11 +636,10 @@ export class DuckDBDialect extends PgDialect {
       qualifyJoinColumns: this.options.qualifyRawJoinColumns === true,
     });
 
-    const query = {
-      ...result,
-      sql: transformed.sql,
-    };
-    if (kinds.size > 0) queryParamKinds.set(query, kinds);
+    const query = transformed.transformed
+      ? { ...result, sql: transformed.sql }
+      : result;
+    if (kinds.scalars || kinds.arrays) queryParamKinds.set(query, kinds);
     return query;
   }
 }

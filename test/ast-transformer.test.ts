@@ -17,6 +17,19 @@ import {
 
 describe('transformSQL', () => {
   describe('array operators and bounds', () => {
+    it('rewrites standalone bounds without reprinting other SQL tokens', () => {
+      const query =
+        "select  array_upper(ARRAY['a','b'],1) as n, $1 AS \"Case\"";
+      const expected =
+        "select  nullif(array_length(ARRAY['a','b']), 0) as n, $1 AS \"Case\"";
+      for (let i = 0; i < 2; i++) {
+        expect(transformSQL(query, { qualifyJoinColumns: false })).toEqual({
+          transformed: true,
+          sql: expected,
+        });
+      }
+    });
+
     it.each([
       'SELECT * FROM t WHERE tags @> ARRAY[1,2]',
       'SELECT * FROM t WHERE tags <@ ARRAY[1,2]',

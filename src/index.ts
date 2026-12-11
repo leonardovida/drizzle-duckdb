@@ -8,6 +8,7 @@ export {
   duckDbMap,
   duckDbStruct,
   duckDbUnion,
+  duckDbVariant,
   duckDbJson,
   duckDbBlob,
   duckDbInet,
