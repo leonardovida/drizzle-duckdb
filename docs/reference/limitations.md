@@ -72,7 +72,7 @@ await db.execute(sql`
 `);
 ```
 
-This driver does not provide first-class column helpers for raw `VARIANT` or `GEOMETRY` values yet.
+Use [duckDbVariant()]({{ '/api/columns' | relative_url }}#variant) for native `VARIANT` values. There is no dedicated `GEOMETRY` builder.
 
 If a result column has a type the installed `@duckdb/node-api` cannot convert, the query throws `DuckDB returned a column type that @duckdb/node-api cannot materialize to JavaScript ...` with the column names. Cast or project those columns as shown above.
 
@@ -149,7 +149,7 @@ While an `executeBatches()` loop is open, its connection cannot run other querie
 
 ### Result Value Types
 
-Each result column is converted on its own. `TIMESTAMP_NS`, `TIME WITH TIME ZONE` and `TIME_NS` columns come back as DuckDB's text, which keeps precision a JavaScript value would lose. Other columns keep their JavaScript values, whatever else the query selects: `BLOB` is a `Buffer`, `BIGINT`, `HUGEINT` and `UBIGINT` are `bigint`, and `DATE` is a `Date`.
+Each result column is converted on its own. Top-level `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `TIME WITH TIME ZONE` and `TIME_NS` columns come back as DuckDB text to preserve precision. Other columns keep their JavaScript values. For example, `BIGINT`, `HUGEINT` and `UBIGINT` are `bigint`, and a finite `DATE` is a `Date`. Nested timestamps still use JavaScript dates.
 
 Raw `db.execute()` results use `@duckdb/node-api` values directly. `COUNT(*)` and `SUM` of an integer column return a `bigint`, `TIME` returns microseconds as a `bigint`, and `INTERVAL` returns `{ months, days, micros }`. Columns selected through the query builder or relational queries use their column's decoder, for example `duckDbInterval()` and `interval()` from `drizzle-orm/pg-core` return interval text such as `'1 day 02:00:00'`.
 
@@ -390,7 +390,7 @@ for await (const chunk of db.executeBatches(
 - The `DRIZZLE_DUCKDB_FORCE_LITERAL_TIMESTAMPS` environment variable is set to any non-empty value other than `0`
 - The column sets `bindMode: 'literal'`
 
-`bindMode: 'bind'` forces native binding, including on Bun and when the environment variable is set. Columns with `duckDbType` set to `TIMESTAMP_S`, `TIMESTAMP_MS` or `TIMESTAMP_NS` always use literals.
+`bindMode: 'bind'` forces native binding, including on Bun and when the environment variable is set. Columns with `duckDbType` set to `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` or `TIMESTAMPTZ_NS` always use literals.
 
 Both paths store the same value. Strings without an offset are UTC, and a naive `TIMESTAMP` string with an offset is converted to UTC, whatever the session `TimeZone`.
 

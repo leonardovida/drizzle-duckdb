@@ -16,6 +16,7 @@
 ## Workflow
 
 - Read `README.md`, `CONTRIBUTING.md`, and `git status` before edits.
+- For the public API, start with [docs/llms.txt](docs/llms.txt). The same file ships in the npm package. Keep its examples and the README quick start runnable with `bun run check:package` after building.
 - Report security issues as described in `SECURITY.md`, not in public issues.
 - Prefer `rg` for search and `apply_patch` for edits.
 - Use Bun for installs and scripts.

@@ -9,10 +9,6 @@ nav_order: 1
 
 Install Drizzle DuckDB and its peer dependencies, `drizzle-orm` and `@duckdb/node-api`.
 
-{: .warning }
-
-> Install `@duckdbfan/drizzle-duckdb`.
-
 Version 3 is a release candidate published under the `next` tag. It requires drizzle-orm 1.0, which is also a release candidate. A plain install without `@next` selects version 2.6, which works with drizzle-orm 0.40.1 to 0.45 and is documented on the [`2.x` branch](https://github.com/leonardovida/drizzle-duckdb/tree/2.x).
 
 ## Package Installation
@@ -73,19 +69,17 @@ Create a test file to verify everything works:
 
 ```typescript
 // test.ts
-import { DuckDBInstance } from '@duckdb/node-api';
 import { drizzle } from '@duckdbfan/drizzle-duckdb';
 import { sql } from 'drizzle-orm';
 
 async function test() {
-  const instance = await DuckDBInstance.create(':memory:');
-  const connection = await instance.connect();
-  const db = drizzle(connection);
-
-  const result = await db.execute(sql`SELECT 'Hello, DuckDB!' as message`);
-  console.log(result[0].message); // Hello, DuckDB!
-
-  connection.closeSync();
+  const db = await drizzle(':memory:');
+  try {
+    const result = await db.execute(sql`SELECT 'Hello, DuckDB!' as message`);
+    console.log(result[0].message); // Hello, DuckDB!
+  } finally {
+    await db.close();
+  }
 }
 
 test();

@@ -337,7 +337,7 @@ try {
 }
 ```
 
-`close()` interrupts queries that are still running, so they reject instead of staying pending. See [close()]({{ '/api/database' | relative_url }}#close).
+`close()` interrupts queries that are still running, so they reject instead of staying pending. Repeated calls on the same database or DuckDB pool wait for the same shutdown. They also report the same error if shutdown fails. See [close()]({{ '/api/database' | relative_url }}#close).
 
 For manual connections, close them explicitly:
 

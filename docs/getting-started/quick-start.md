@@ -36,17 +36,10 @@ export const posts = pgTable('posts', {
 
 ```typescript
 // db.ts
-import { DuckDBInstance } from '@duckdb/node-api';
 import { drizzle } from '@duckdbfan/drizzle-duckdb';
 
-// In-memory database
-const instance = await DuckDBInstance.create(':memory:');
-
-// Or persistent file
-// const instance = await DuckDBInstance.create('./my-database.duckdb');
-
-const connection = await instance.connect();
-export const db = drizzle(connection);
+// For persistence, replace ':memory:' with './my-database.duckdb'.
+export const db = await drizzle(':memory:');
 ```
 
 ## 3. Create Tables
@@ -165,7 +158,6 @@ const [deleted] = await db.delete(users).where(eq(users.id, 1)).returning();
 ## Complete Example
 
 ```typescript
-import { DuckDBInstance } from '@duckdb/node-api';
 import { drizzle } from '@duckdbfan/drizzle-duckdb';
 import { pgTable, integer, text } from 'drizzle-orm/pg-core';
 import { eq, sql } from 'drizzle-orm';
@@ -178,45 +170,42 @@ const users = pgTable('users', {
 });
 
 async function main() {
-  // Connect
-  const instance = await DuckDBInstance.create(':memory:');
-  const connection = await instance.connect();
-  const db = drizzle(connection);
+  const db = await drizzle(':memory:');
+  try {
+    // Create table
+    await db.execute(sql`
+      CREATE TABLE users (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL
+      )
+    `);
 
-  // Create table
-  await db.execute(sql`
-    CREATE TABLE users (
-      id INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL
-    )
-  `);
+    // Insert
+    await db.insert(users).values([
+      { id: 1, name: 'Alice', email: 'alice@example.com' },
+      { id: 2, name: 'Bob', email: 'bob@example.com' },
+    ]);
 
-  // Insert
-  await db.insert(users).values([
-    { id: 1, name: 'Alice', email: 'alice@example.com' },
-    { id: 2, name: 'Bob', email: 'bob@example.com' },
-  ]);
+    // Query
+    const allUsers = await db.select().from(users);
+    console.log('All users:', allUsers);
 
-  // Query
-  const allUsers = await db.select().from(users);
-  console.log('All users:', allUsers);
+    const alice = await db.select().from(users).where(eq(users.name, 'Alice'));
+    console.log('Alice:', alice[0]);
 
-  const alice = await db.select().from(users).where(eq(users.name, 'Alice'));
-  console.log('Alice:', alice[0]);
+    // Update
+    await db.update(users).set({ name: 'Alice Smith' }).where(eq(users.id, 1));
 
-  // Update
-  await db.update(users).set({ name: 'Alice Smith' }).where(eq(users.id, 1));
+    // Delete
+    await db.delete(users).where(eq(users.id, 2));
 
-  // Delete
-  await db.delete(users).where(eq(users.id, 2));
-
-  // Final state
-  const remaining = await db.select().from(users);
-  console.log('Remaining users:', remaining);
-
-  // Cleanup
-  connection.closeSync();
+    // Final state
+    const remaining = await db.select().from(users);
+    console.log('Remaining users:', remaining);
+  } finally {
+    await db.close();
+  }
 }
 
 main().catch(console.error);
