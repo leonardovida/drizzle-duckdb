@@ -49,29 +49,6 @@ export function parseArgs(argv: string[]): CliArgs {
   return { ghaOutput, runFilters };
 }
 
-function toActionRows(data: any): ActionBenchRow[] {
-  const rows: ActionBenchRow[] = [];
-
-  for (const file of data.files ?? []) {
-    for (const group of file.groups ?? []) {
-      for (const bench of group.benchmarks ?? []) {
-        if (bench?.hz == null) {
-          continue;
-        }
-
-        rows.push({
-          name: bench.name,
-          unit: 'ops/s',
-          value: bench.hz,
-          range: bench.rme ?? 0,
-        });
-      }
-    }
-  }
-
-  return rows.sort((a, b) => a.name.localeCompare(b.name));
-}
-
 async function writeJson(
   outPath: string,
   rows: ActionBenchRow[]
@@ -134,8 +111,14 @@ async function main(): Promise<void> {
   await runVitest(tempJson, runFilters);
 
   const raw = await fs.readFile(tempJson, 'utf8');
-  const rows = toActionRows(JSON.parse(raw));
-  normalizePerfFile(rows);
+  const rows = normalizePerfFile(JSON.parse(raw))
+    .map<ActionBenchRow>(({ name, opsPerSecond, relativeMargin }) => ({
+      name,
+      unit: 'ops/s',
+      value: opsPerSecond,
+      range: relativeMargin,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
   await fs.unlink(tempJson).catch(() => {});
 
   const outPath = ghaOutput ?? 'action-bench.json';

@@ -48,6 +48,26 @@ describe('compare-perf', () => {
     ]);
   });
 
+  test('reads saved Vitest groups, ignoring skipped benchmarks and rejecting duplicates', () => {
+    const scan = { benchmarks: [{ name: 'scan', hz: 100, rme: 1.5 }] };
+    const skipped = { benchmarks: [{ name: 'skipped' }] };
+    const lookup = { benchmarks: [{ name: 'lookup', hz: 800 }] };
+    expect(
+      normalizePerfFile({
+        files: [{ groups: [scan, skipped] }, { groups: [lookup] }],
+      })
+    ).toEqual([
+      { name: 'scan', opsPerSecond: 100, relativeMargin: 1.5 },
+      { name: 'lookup', opsPerSecond: 800, relativeMargin: 0 },
+    ]);
+    expect(() =>
+      normalizePerfFile({ files: [{ groups: [scan, scan] }] })
+    ).toThrow(/duplicate/i);
+    expect(() => normalizePerfFile({ files: [{ groups: [skipped] }] })).toThrow(
+      /no measurements/
+    );
+  });
+
   test('loads current and legacy files from disk', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'compare-perf-'));
     tempDirs.push(dir);
