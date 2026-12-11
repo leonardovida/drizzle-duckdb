@@ -26,18 +26,11 @@ Settings and query patterns that affect DuckDB throughput and latency.
 const count = await db.appendRows(events, rows); // number of rows appended
 ```
 
-Measured on one machine with `@duckdb/node-api` 1.5.6, 10,000 rows of 3 columns:
-
-```
-db.insert().values(rows):  275 ms
-db.appendRows(table, rows): 13 ms
-```
-
-Rules:
+Large batches of matching `INTEGER`, `BIGINT`, `DOUBLE`, `BOOLEAN` and `VARCHAR` columns can use DuckDB data chunks. This cuts the number of calls into the native client. If a value needs a cast or a database default, the driver switches to row appends for the rest of the batch. You can measure this path with `bun run perf:run -- test/perf/append.bench.ts`.
 
 - Row objects use the same keys as `db.insert()`. Missing keys take the column default, including `$defaultFn()` values.
 - There is no `RETURNING` and no `ON CONFLICT`. Use `db.insert()` for those.
-- Values a column sends as SQL cannot be appended: `duckDbStruct` and `duckDbUnion` values, empty lists, and lists or maps that hold objects or Buffers. `appendRows()` throws and names the column.
+- Use `insert()` for `duckDbStruct`, `duckDbVariant`, `duckDbUnion`, empty lists and lists or maps that hold objects or Buffers. The appender cannot evaluate their SQL expressions.
 - Tables with generated columns are not supported.
 - It needs an `@duckdb/node-api` connection or pool. pg_duckdb clients throw.
 - Outside a transaction, a failure can leave earlier rows of the batch in the table. For all or nothing, use `db.transaction((tx) => tx.appendRows(table, rows))`.
@@ -93,17 +86,9 @@ const pool = createDuckDBConnectionPool(instance, {
 });
 ```
 
-### Benchmark: Pool vs Single Connection
+### Measure concurrent queries
 
-```
-10 concurrent queries:
-  Single connection: 2,120ms (serialized)
-  Pool (size 4):       657ms (3.2x faster)
-
-Heavy workload (8 concurrent):
-  Single: 953ms
-  Pool:   244ms (3.9x faster)
-```
+Run `bun run perf:run -- test/perf/paired.bench.ts -t concurrency` to compare eight simultaneous count queries on one connection and a pool of four. Also test representative queries against your own database. Large scans may already use every available DuckDB thread.
 
 ## Streaming Large Results
 
@@ -158,7 +143,7 @@ It returns an Arrow table only when the client result exposes an Arrow API. `@du
 
 Run `bun run perf:run` to compare native rows, raw objects, builders, columnar output, streaming, concurrency and exact decimal conversion. Benchmarks validate row counts or checksums. The output includes throughput and relative margin of error, with runtime, CPU, dependency and dataset metadata in `action-bench.json.meta.json`. Raw Vitest measurements are saved under `perf-results/`.
 
-Use `bun run perf:compare -- --fail-on-regression old.json new.json` to reject missing measurements or a throughput drop beyond the threshold and reported uncertainty. `--allow-new` permits added benchmarks, while removed benchmarks still fail. Pull requests measure their base revision on the same runner before applying this gate. Historical action reports use a `105.2631579%` worsening ratio for a 5% throughput drop and report alerts without independently failing the job.
+Use `bun run perf:compare -- --fail-on-regression old.json new.json` to reject missing measurements or a throughput drop beyond the threshold and reported uncertainty. Both inputs accept `action-bench.json` or raw Vitest reports under `perf-results/`. For repeated runs, pass comma-separated paths on each side, such as `old1.json,old2.json new1.json,new2.json`. `--allow-new` permits added benchmarks, while removed benchmarks still fail. Pull requests measure their base revision on the same runner before applying this gate. Historical action reports use a `105.2631579%` worsening ratio for a 5% throughput drop and report alerts without independently failing the job.
 
 After building, run `node --expose-gc scripts/measure-memory.ts` with Node 24 or newer for separate-process memory comparisons. It saves RSS observations and checksums in `perf-results/memory.json`. RSS is sampled, so observed peaks are lower bounds. Latency alone does not establish memory efficiency.
 
@@ -178,12 +163,7 @@ const users = await db
   .from(usersTable);
 ```
 
-### Benchmark: Wide vs Narrow Selection
-
-```
-Wide row (8 columns):   39 ops/sec
-Narrow (2 columns):  4,707 ops/sec
-```
+Compare projections on the same table with the same filters and row count. The time saved depends on the selected types and the volume of data that crosses into JavaScript.
 
 ### Prefer Native DuckDB Types
 

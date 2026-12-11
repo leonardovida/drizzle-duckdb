@@ -1,7 +1,48 @@
 import { DuckDBInstance } from '@duckdb/node-api';
 import { sql } from 'drizzle-orm';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { createDuckDBConnectionPool, drizzle } from '../src';
+
+test('concurrent pool shutdown callers wait for the same disconnect', async () => {
+  const instance = await DuckDBInstance.create(':memory:');
+  const pool = createDuckDBConnectionPool(instance, { size: 1 });
+  const connection = await pool.acquire();
+  await pool.release(connection);
+  const gate = Promise.withResolvers<void>();
+  const disconnect = vi.fn(() => gate.promise);
+  Object.assign(connection, { close: disconnect });
+  try {
+    const first = pool.close();
+    const second = pool.close();
+    const finished = vi.fn();
+    void second.then(finished);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(finished).not.toHaveBeenCalled();
+    gate.resolve();
+    await Promise.all([first, second]);
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(pool.stats().total).toBe(0);
+  } finally {
+    gate.resolve();
+    await pool.close();
+    connection.closeSync();
+    instance.closeSync();
+  }
+});
+
+test('database shutdown only ends a supplied client once, including on failure', async () => {
+  const error = new Error('disconnect failed');
+  const end = vi.fn(async () => {
+    throw error;
+  });
+  const db = drizzle({ query: async () => [], end });
+  const outcomes = await Promise.allSettled([db.close(), db.close()]);
+  expect(outcomes).toEqual([
+    { status: 'rejected', reason: error },
+    { status: 'rejected', reason: error },
+  ]);
+  expect(end).toHaveBeenCalledTimes(1);
+});
 
 test('pending acquires reject when pool closes', async () => {
   const instance = await DuckDBInstance.create(':memory:');

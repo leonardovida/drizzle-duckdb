@@ -64,6 +64,7 @@ type DateColType =
   | 'TIMESTAMP'
   | 'DATETIME'
   | 'TIMESTAMPTZ'
+  | 'TIMESTAMPTZ_NS'
   | 'TIMESTAMP_MS'
   | 'TIMESTAMP_NS'
   | 'TIMESTAMP_S';
@@ -536,6 +537,64 @@ export const duckDbUnion = <TData extends DuckDbUnionValue = DuckDbUnionValue>(
     },
   })(name);
 
+// Cast each member before DuckDB chooses a common list type. Otherwise
+// [1, 'two'] either coerces both members or fails during binding.
+function variantExpression(value: unknown): SQL {
+  if (Array.isArray(value)) {
+    const items = Array.from(value, variantExpression);
+    return sql`[${sql.join(items, sql`, `)}]::VARIANT`;
+  }
+  if (isRecord(value)) {
+    const fields = Object.entries(value).map(([key, item]) => {
+      if (!key || key.includes('\0')) {
+        throw new Error(
+          'VARIANT object keys must be nonempty and contain no NUL bytes'
+        );
+      }
+      // node-api decodes VARIANT objects through normal JS assignment and
+      // silently loses this key. Reject the write before it can lose data.
+      if (key === '__proto__') {
+        throw new Error(
+          'VARIANT cannot round-trip "__proto__". Use duckDbJson() for this object.'
+        );
+      }
+      const field = sql.raw(`"${key.replace(/"/g, '""')}"`);
+      return sql`${field} := ${variantExpression(item)}`;
+    });
+    // DuckDB cannot construct an empty STRUCT.
+    if (!fields.length) return sql`'{}'::JSON::VARIANT`;
+    return sql`struct_pack(${sql.join(fields, sql`, `)})::VARIANT`;
+  }
+  if (typeof value === 'string') {
+    // A JSON string stays a string, even when it looks like a pg array literal.
+    return sql`${sql.param(wrapJson(value))}::JSON::VARIANT`;
+  }
+  if (typeof value === 'number') {
+    // Larger integral JS numbers normally bind as BIGINT and read back as bigint.
+    return sql`${sql.param(value)}::DOUBLE::VARIANT`;
+  }
+  if (
+    value === null ||
+    typeof value === 'boolean' ||
+    typeof value === 'bigint' ||
+    value instanceof Date ||
+    value instanceof Uint8Array
+  ) {
+    return sql`${sql.param(value)}::VARIANT`;
+  }
+  throw new TypeError(
+    'Unsupported VARIANT value. Use a scalar, array, plain object or null.'
+  );
+}
+
+/** Native DuckDB VARIANT. Reads retain the node-api value, including bigint. */
+export const duckDbVariant = <TData = unknown>(name: string) =>
+  customType<{ data: TData; driverData: TData }>({
+    dataType: () => 'VARIANT',
+    toDriver: variantExpression,
+    fromDriver: (value) => value,
+  })(name);
+
 /**
  * JSON column type that wraps values and delays JSON.stringify() to binding time.
  * This ensures consistent handling with other wrapped types.
@@ -679,7 +738,12 @@ export const duckDbInterval = (name: string) =>
 type TimestampMode = 'date' | 'string';
 
 type DuckDbTimestampType =
-  'TIMESTAMP' | 'TIMESTAMPTZ' | 'TIMESTAMP_S' | 'TIMESTAMP_MS' | 'TIMESTAMP_NS';
+  | 'TIMESTAMP'
+  | 'TIMESTAMPTZ'
+  | 'TIMESTAMP_S'
+  | 'TIMESTAMP_MS'
+  | 'TIMESTAMP_NS'
+  | 'TIMESTAMPTZ_NS';
 
 type DuckDbTimeType = 'TIME' | 'TIMETZ' | 'TIME_NS';
 
@@ -708,7 +772,11 @@ function isTimestampWithTimezone(
   duckDbType: DuckDbTimestampType,
   options: TimestampOptions
 ): boolean {
-  return duckDbType === 'TIMESTAMPTZ' || options.withTimezone === true;
+  return (
+    duckDbType === 'TIMESTAMPTZ' ||
+    duckDbType === 'TIMESTAMPTZ_NS' ||
+    options.withTimezone === true
+  );
 }
 
 function resolveTimeType(options: TimeOptions): DuckDbTimeType {

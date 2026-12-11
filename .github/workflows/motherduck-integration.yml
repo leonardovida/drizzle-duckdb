@@ -125,11 +125,8 @@ jobs:
           const connection = await instance.connect();
           const db = drizzle(connection);
 
-          const taxiSample = await db.execute(sql`select count(*) as count from sample_data.nyc.taxi limit 1`);
-          if (!taxiSample?.length || Number(taxiSample[0]?.count ?? 0) <= 0) {
-            throw new Error('sample_data.nyc.taxi returned no rows');
-          }
-
+          // The taxi example and integration suite already check the sample
+          // source, including workspaces without the sample_data share.
           const joinResults = await db.execute(sql`
             select c.name, sum(o.total) as total
             from ci_extension.ci_contacts c

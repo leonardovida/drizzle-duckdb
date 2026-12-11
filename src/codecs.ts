@@ -106,10 +106,13 @@ export const duckDbCodecs: Codecs = {
   jsonb: decoding(parseJson),
 };
 
-/** How a bound parameter relates to a column. */
-export type ParamKind = 'scalar' | 'array';
+/** Record each group directly so large inserts need no second classification pass. */
+export interface ParamKinds {
+  scalars?: Set<number>;
+  arrays?: Set<number>;
+}
 
-let paramKindRecording: Map<number, ParamKind> | undefined;
+let paramKindRecording: ParamKinds | undefined;
 
 /**
  * Run `build`, which renders a query, and collect the kind of every param
@@ -119,10 +122,10 @@ let paramKindRecording: Map<number, ParamKind> | undefined;
  */
 export function recordParamKinds<T>(build: () => T): {
   result: T;
-  kinds: Map<number, ParamKind>;
+  kinds: ParamKinds;
 } {
   const previous = paramKindRecording;
-  const kinds = new Map<number, ParamKind>();
+  const kinds: ParamKinds = {};
   paramKindRecording = kinds;
   try {
     return { result: build(), kinds };
@@ -133,10 +136,12 @@ export function recordParamKinds<T>(build: () => T): {
 
 function recordParam(escaped: string, column: Column): void {
   if (!paramKindRecording) return;
-  const match = /^\$(\d+)$/.exec(escaped);
-  if (!match) return;
+  if (escaped[0] !== '$') return;
+  const index = Number(escaped.slice(1)) - 1;
+  if (!Number.isSafeInteger(index) || index < 0) return;
   const dimensions = (column as Column & { dimensions?: number }).dimensions;
-  paramKindRecording.set(Number(match[1]) - 1, dimensions ? 'array' : 'scalar');
+  const key = dimensions ? 'arrays' : 'scalars';
+  (paramKindRecording[key] ??= new Set()).add(index);
 }
 
 function isNumericColumn(column: Column): boolean {

@@ -491,11 +491,14 @@ export class DuckDBDatabase<
     this.$with = new DuckDBQueryBuilder(dialect).$with;
   }
 
-  /**
-   * Close the database connection pool and instance.
-   * Should be called when shutting down the application.
-   */
-  async close(): Promise<void> {
+  private closing?: Promise<void>;
+
+  /** Close the client and instance once, even across concurrent shutdown hooks. */
+  close(): Promise<void> {
+    return (this.closing ??= this.closeResources());
+  }
+
+  private async closeResources(): Promise<void> {
     let firstError: unknown;
 
     try {

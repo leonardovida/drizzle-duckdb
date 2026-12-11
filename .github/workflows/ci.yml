@@ -134,8 +134,13 @@ jobs:
         run: CI=1 bun run test -- --testTimeout 60000 --hookTimeout 60000
 
   drizzle-floor:
-    name: Drizzle minimum version contract
+    name: Drizzle contract (${{ matrix.drizzle }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # rc.6 removed the cache module and shortened the prepared query constructor.
+        drizzle: ['1.0.0-rc.5', '1.0.0-rc.6']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7.1.0
@@ -146,13 +151,13 @@ jobs:
         with:
           bun-version: '1.4.4'
       - run: bun install --frozen-lockfile
-      - run: bun add --dev --no-save drizzle-orm@1.0.0-rc.5
+      - run: bun add --dev --no-save drizzle-orm@${{ matrix.drizzle }}
       - run: bun run typecheck
       - run: CI=1 bun run test
       - run: bun run build
       - run: bun run check:package
         env:
-          CONSUMER_DRIZZLE_VERSION: '1.0.0-rc.5'
+          CONSUMER_DRIZZLE_VERSION: ${{ matrix.drizzle }}
 
   runtime-floor:
     name: Packed consumer on minimum Node runtime

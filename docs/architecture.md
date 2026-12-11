@@ -27,6 +27,7 @@ A short map of the source tree for contributors.
 ## Client and Value Conversion
 
 - `src/client.ts`: parameter preparation, value conversion to `@duckdb/node-api` values with explicit bind types, materialized execution with a per-column result converter, streaming (`executeInBatches`, `executeInBatchesRaw`) with a per-connection streaming marker, the columnar path behind `executeArrow`, column name deduplication, and connection cleanup that interrupts running queries.
+- `src/sql/chunk-reader.ts` reads each DuckDB vector once per chunk for materialized, streaming and columnar results. Primitive vectors already return JavaScript values. Other types use the converter selected by `src/client.ts`.
 - `src/value-wrappers*.ts`: wrappers for list, array, struct, map, JSON, blob and timestamp values, and the list item type inference used for binding.
 
 ## DuckDB Types, Helpers, and Rewriting
@@ -36,7 +37,7 @@ A short map of the source tree for contributors.
 - `src/motherduck.ts`: MotherDuck table function and session identity helpers.
 - `src/jev.ts` and `src/prompt.ts`: MotherDuck `prompt_jev` and `prompt` builders. Both inline settings as constants through `src/sql-constants.ts`.
 - `src/ducklake.ts`: DuckLake attach, pool setup and the compaction helper.
-- `src/sql/ast-transformer.ts`: AST-based SQL transformer using `node-sql-parser`. It parses only queries that match a rewrite pattern and keeps the original SQL when the printed result would drop string literals, parameters or quoted identifiers. Visitors in `src/sql/visitors/` rewrite `array_lower`/`array_upper` (`array-bounds.ts`, with a text fallback in `src/sql/array-bounds-text.ts` for statements the parser cannot read), qualify ambiguous join columns (`column-qualifier.ts`), alias `generate_series` (`generate-series-alias.ts`) and hoist `WITH` clauses out of set operation arms (`union-with-hoister.ts`). Postgres array operators pass through unchanged.
+- `src/sql/ast-transformer.ts` uses the PostgreSQL grammar of `node-sql-parser`. When only first-dimension array bounds need rewriting, `src/sql/array-bounds-text.ts` replaces the calls in place. Structural rewrites use the visitors in `src/sql/visitors/` for bounds, join qualification, `generate_series` aliases and `WITH` clauses in set operations. The driver checks that the printed SQL preserves literals, parameters and quoted identifiers. Native array operators pass through unchanged.
 - `src/sql/result-mapper.ts`: maps result rows into Drizzle's nested selection shape.
 
 ## Introspection and CLI

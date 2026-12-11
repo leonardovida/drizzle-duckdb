@@ -80,6 +80,51 @@ export type MotherDuckDiveDeleteRow = {
   success: boolean;
 };
 
+export type MotherDuckGuideSummaryRow = {
+  id: string;
+  topic: string | null;
+  title: string;
+  description: string | null;
+  owner_id: string;
+  owner_name: string | null;
+  /** Organization visibility only. Use mdListGuideGrantees for individual grants. */
+  access: 'user' | 'organization' | (string & {});
+  current_version: number;
+  created_at: Date | string;
+  updated_at: Date | string | null;
+};
+
+export type MotherDuckGuideReference = {
+  type: 'catalog' | 'dive' | 'flight' | 'guide';
+  url: string | null;
+  schema: string | null;
+  table: string | null;
+  column: string | null;
+  view: string | null;
+  macro: string | null;
+  guide_id: string | null;
+  dive_id: string | null;
+  flight_id: string | null;
+  description: string | null;
+};
+
+export type MotherDuckGuideDetailRow = MotherDuckGuideSummaryRow & {
+  /** The requested version, which may differ from current_version. */
+  version: number;
+  version_change_comment: string | null;
+  version_external_id: string | null;
+  version_created_at: Date | string;
+  references: MotherDuckGuideReference[] | null;
+  content: string;
+};
+
+export type MotherDuckGuideVersionRow = {
+  version: number;
+  change_comment: string | null;
+  external_id: string | null;
+  created_at: Date | string;
+};
+
 export type MotherDuckFlightSummaryRow = {
   flight_id: string;
   flight_name: string;
@@ -98,19 +143,28 @@ export type MotherDuckFlightSummaryRow = {
  */
 export type MotherDuckFlightInstanceType = 'F4' | 'F8' | 'F16' | 'F32';
 
-export type MotherDuckFlightVersionRow = {
+type FlightStringMap =
+  | { key: string; value: string }[]
+  | Record<string, string>
+  | Map<string, string>;
+
+/** md_list_flight_versions omits the source, dependencies and chart. */
+export type MotherDuckFlightVersionSummaryRow = {
   version_id: string;
   flight_id: string;
   flight_version: number;
   created_at: Date | string;
   access_token_name: string;
   flight_secret_names: string[];
-  config: Record<string, string> | Map<string, string> | null;
-  source_code: string;
-  requirements_txt: string | null;
+  config: FlightStringMap | null;
   max_runtime_sec?: number;
   /** Returned by MotherDuck clients from 1.5.5 on. */
   instance_type?: MotherDuckFlightInstanceType | (string & {}) | null;
+};
+
+export type MotherDuckFlightVersionRow = MotherDuckFlightVersionSummaryRow & {
+  source_code: string;
+  requirements_txt: string | null;
   /**
    * The version's metadata, currently only a `chart` key when the Flight has
    * a chart. Returned by `md_get_flight_version` on current MotherDuck
@@ -118,11 +172,7 @@ export type MotherDuckFlightVersionRow = {
    * MAP values as key and value entries, so select `metadata['chart']` to read
    * the chart as a string.
    */
-  metadata?:
-    | { key: string; value: string }[]
-    | Record<string, string>
-    | Map<string, string>
-    | null;
+  metadata?: FlightStringMap | null;
 };
 
 export type MotherDuckFlightRunRow = {
@@ -130,7 +180,7 @@ export type MotherDuckFlightRunRow = {
   flight_id: string;
   flight_name: string;
   flight_version: number;
-  config: Record<string, string> | Map<string, string> | null;
+  config: FlightStringMap | null;
   run_number: number | bigint;
   is_scheduled: boolean;
   status: string;
@@ -163,19 +213,16 @@ export type MotherDuckFlightCancelRunRow = {
   canceled_count: number | bigint;
 };
 
-export type MotherDuckFlightGranteeRow = {
-  /** NULL when the caller may read the Flight but not manage its grants. */
+type ObjectGrantee<Privilege extends string> = {
+  /** NULL when the caller may read the object but not manage its grants. */
   grantee_name: string | null;
   grantee_type: 'user' | 'role' | 'organization' | (string & {});
-  privilege: 'run' | (string & {});
+  privilege: Privilege | (string & {});
 };
 
-export type MotherDuckDiveGranteeRow = {
-  /** NULL when the caller may read the Dive but not manage its grants. */
-  grantee_name: string | null;
-  grantee_type: 'user' | 'role' | 'organization' | (string & {});
-  privilege: 'read' | (string & {});
-};
+export type MotherDuckFlightGranteeRow = ObjectGrantee<'run'>;
+export type MotherDuckDiveGranteeRow = ObjectGrantee<'read'>;
+export type MotherDuckGuideGranteeRow = ObjectGrantee<'read'>;
 
 /** Flight metadata that `md_create_flight` and `md_update_flight` accept. */
 export type MotherDuckFlightMetadata = {
@@ -234,6 +281,24 @@ export interface MotherDuckFlightLogOptions extends MotherDuckPaginationOptions 
 
 export interface MotherDuckListDivesOptions extends MotherDuckPaginationOptions {
   includeOrgShares?: boolean | SQLWrapper;
+}
+
+export type MotherDuckGuideReferenceInput =
+  | { type: 'dive' | 'flight' | 'guide'; uuid: string }
+  | {
+      type: 'catalog';
+      url: string;
+      schema?: string;
+      table?: string;
+      column?: string;
+      view?: string;
+      macro?: string;
+    };
+
+export interface MotherDuckListGuidesOptions extends MotherDuckPaginationOptions {
+  /** Include the topic and its subtopics. */
+  topic?: string | SQLWrapper;
+  reference?: MotherDuckGuideReferenceInput | SQLWrapper;
 }
 
 /** A share or database a Dive reads from, as `md_create_dive` accepts it. */
@@ -848,6 +913,85 @@ export function mdGetDiveVersion(
   );
 }
 
+function guideReferenceArg(
+  reference: MotherDuckListGuidesOptions['reference']
+): SQLWrapper | undefined {
+  if (reference === undefined || isSQLWrapper(reference)) return reference;
+  const catalog = reference.type === 'catalog' ? reference : undefined;
+  if (catalog) {
+    if (!catalog.url?.startsWith('md:')) {
+      throw new Error('A Guide catalog reference requires an md: URL');
+    }
+    const targets = [catalog.table, catalog.view, catalog.macro].filter(
+      Boolean
+    );
+    if (targets.length > 1 || (targets.length && !catalog.schema)) {
+      throw new Error(
+        'Specify a schema and only one table, view or macro in a Guide reference'
+      );
+    }
+    if (catalog.column && !catalog.table) {
+      throw new Error('A Guide column reference requires a table');
+    }
+  }
+  const uuid = reference.type === 'catalog' ? null : reference.uuid;
+  if (!catalog && !uuid)
+    throw new Error('A Guide object reference requires a UUID');
+
+  // The lookup takes one STRUCT, with a UUID input even though the result
+  // separates guide_id, dive_id and flight_id.
+  return sql`struct_pack(
+    "type" := ${sql.param(reference.type)},
+    url := ${sql.param(catalog?.url ?? null)},
+    "schema" := ${sql.param(catalog?.schema ?? null)},
+    "table" := ${sql.param(catalog?.table ?? null)},
+    "column" := ${sql.param(catalog?.column ?? null)},
+    "view" := ${sql.param(catalog?.view ?? null)},
+    "macro" := ${sql.param(catalog?.macro ?? null)},
+    uuid := CAST(${sql.param(uuid)} AS UUID),
+    description := NULL::VARCHAR
+  )`;
+}
+
+/** List visible Guides, optionally filtered by topic subtree or reference. */
+export function mdListGuides(options: MotherDuckListGuidesOptions = {}): SQL {
+  return motherDuckNamedFunction('md_list_guides', [
+    { name: 'topic', value: options.topic },
+    { name: 'reference', value: guideReferenceArg(options.reference) },
+    ...motherDuckPagedParams(options),
+  ]);
+}
+
+/** Read the latest version by default, or a specific version with its content. */
+export function mdGetGuide(
+  id: string | SQLWrapper,
+  version?: number | SQLWrapper
+): SQL {
+  return motherDuckNamedFunction('md_get_guide', [
+    { name: 'id', value: sql`CAST(${motherDuckArg(id)} AS UUID)` },
+    { name: 'version', value: version },
+  ]);
+}
+
+export function mdListGuideVersions(
+  id: string | SQLWrapper,
+  options: MotherDuckPaginationOptions = {}
+): SQL {
+  return motherDuckNamedFunction(
+    'md_list_guide_versions',
+    motherDuckIdPagedParams(
+      'id',
+      sql`CAST(${motherDuckArg(id)} AS UUID)`,
+      options
+    )
+  );
+}
+
+/** The read grants returned by SHOW GRANTS ON GUIDE. */
+export function mdListGuideGrantees(id: string | SQLWrapper): SQL {
+  return sql`md_list_guide_grantees(CAST(${motherDuckArg(id)} AS UUID))`;
+}
+
 export function motherDuckTableFunction(
   name: MotherDuckTableFunction,
   args: readonly MotherDuckSqlArgument[] = [],
@@ -855,17 +999,29 @@ export function motherDuckTableFunction(
 ): SQL {
   const chunks: SQL[] = args.map((arg) => sql`${motherDuckArg(arg)}`);
 
+  const names = new Set<string>();
   for (const [paramName, value] of Object.entries(options.named ?? {})) {
     if (value !== undefined) {
-      chunks.push(
-        sql`${sql.raw(assertNamedParameterName(paramName))} = ${motherDuckArg(
-          value
-        )}`
-      );
+      const key = assertNamedParameterName(paramName).toLowerCase();
+      if (names.has(key) || (key === 'md_run' && options.mdRun !== undefined)) {
+        throw new Error(
+          `Duplicate MotherDuck table function parameter "${paramName}"`
+        );
+      }
+      names.add(key);
+      chunks.push(sql`${sql.raw(paramName)} = ${motherDuckArg(value)}`);
     }
   }
 
-  if (options.mdRun) {
+  if (
+    name === 'ducklake_table_changes' &&
+    (options.mdRun !== undefined || names.has('md_run'))
+  ) {
+    throw new Error(
+      'ducklake_table_changes is a macro and does not accept md_run'
+    );
+  }
+  if (options.mdRun !== undefined) {
     chunks.push(sql`md_run = ${motherDuckArg(assertRunMode(options.mdRun))}`);
   }
 
@@ -874,6 +1030,11 @@ export function motherDuckTableFunction(
     sql`, `
   )})`;
 }
+
+export const motherDuckReadAvro = (
+  path: string | readonly string[] | SQLWrapper,
+  options?: MotherDuckTableFunctionOptions
+) => motherDuckTableFunction('read_avro', [path], options);
 
 export const motherDuckReadParquet = (
   path: MotherDuckSqlArgument,

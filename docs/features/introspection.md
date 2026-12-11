@@ -87,6 +87,8 @@ The CLI automatically uses `MOTHERDUCK_TOKEN` from the environment for `md:` URL
 
 By default, introspection only returns tables from the **current database**. This prevents accidentally including tables from all attached databases in MotherDuck workspaces.
 
+For an attached Iceberg database on MotherDuck, a single column named `__` can mean the catalog deferred loading column metadata. Attach the database with [`table_resolution 'eager'`](https://motherduck.com/docs/integrations/file-formats/apache-iceberg/#tables-that-show-a-__-column) before generating a schema. This loads each table's columns when listing the catalog.
+
 ### Default Behavior
 
 When you connect to DuckDB or MotherDuck, the introspector uses `SELECT current_database()` to determine which database to introspect. This means:
@@ -292,21 +294,23 @@ DuckDB stores `TEXT` and `STRING` columns as `VARCHAR` and does not keep a `VARC
 
 ### Date/Time Types
 
-| DuckDB Type                                   | Drizzle Builder                           | With `--use-pg-time`                |
-| --------------------------------------------- | ----------------------------------------- | ----------------------------------- |
-| `TIMESTAMP`                                   | `duckDbTimestamp()`                       | `timestamp()`                       |
-| `TIMESTAMP WITH TIME ZONE`                    | `duckDbTimestamp({ withTimezone: true })` | `timestamp({ withTimezone: true })` |
-| `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `duckDbTimestamp({ duckDbType: '...' })`  | same                                |
-| `DATE`                                        | `duckDbDate()`                            | `date()`                            |
-| `TIME`                                        | `duckDbTime()`                            | `time()`                            |
-| `TIME WITH TIME ZONE`                         | `duckDbTime({ withTimezone: true })`      | same                                |
-| `TIME_NS`                                     | `duckDbTime({ duckDbType: 'TIME_NS' })`   | same                                |
+| DuckDB Type                                   | Drizzle Builder                                                     | With `--use-pg-time`                |
+| --------------------------------------------- | ------------------------------------------------------------------- | ----------------------------------- |
+| `TIMESTAMP`                                   | `duckDbTimestamp()`                                                 | `timestamp()`                       |
+| `TIMESTAMP WITH TIME ZONE`                    | `duckDbTimestamp({ withTimezone: true })`                           | `timestamp({ withTimezone: true })` |
+| `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `duckDbTimestamp({ duckDbType: '...' })`                            | same                                |
+| `TIMESTAMPTZ_NS`                              | `duckDbTimestamp({ duckDbType: 'TIMESTAMPTZ_NS', mode: 'string' })` | same                                |
+| `DATE`                                        | `duckDbDate()`                                                      | `date()`                            |
+| `TIME`                                        | `duckDbTime()`                                                      | `time()`                            |
+| `TIME WITH TIME ZONE`                         | `duckDbTime({ withTimezone: true })`                                | same                                |
+| `TIME_NS`                                     | `duckDbTime({ duckDbType: 'TIME_NS' })`                             | same                                |
 
 ### DuckDB-Specific Types
 
 | DuckDB Type       | Drizzle Builder                                                                       |
 | ----------------- | ------------------------------------------------------------------------------------- |
 | `type[]` (list)   | `duckDbList<T \| null>('name', 'TYPE')`                                               |
+| `VARIANT`         | `duckDbVariant('name')` with an unknown value type                                    |
 | `type[n]` (array) | `duckDbArray<T \| null>('name', 'TYPE', n)`                                           |
 | `STRUCT(...)`     | `duckDbStruct<...>('name', { ... })`                                                  |
 | `MAP(K, V)`       | `duckDbMap<Record<string, T \| null>>('name', 'V', { mode: 'object', keyType: 'K' })` |

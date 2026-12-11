@@ -150,6 +150,8 @@ await db.execute(sql`
 `);
 ```
 
+`motherDuckReadAvro(path, options)` accepts one path or a list of paths. For example, `motherDuckReadAvro(['s3://bucket/a.avro', 's3://bucket/b.avro'], { mdRun: 'remote' })` binds both files as one argument to `read_avro`. Parameter names are case insensitive. Passing the same parameter twice, including `mdRun` together with `named.md_run`, throws before execution.
+
 For other supported scan functions, use `motherDuckTableFunction`:
 
 ```typescript
@@ -295,6 +297,49 @@ behind `SHOW GRANTS ON DIVE`, and casts the ID to `UUID`. Rows match
 `organization`) and `privilege` (`read`). `grantee_name` is `NULL` when the
 caller may read the Dive but not manage its grants.
 
+## MotherDuck Guide table functions
+
+Find Guides that refer to a database, schema, table, column, view or macro. A topic filter includes subtopics.
+
+```typescript
+import {
+  mdGetGuide,
+  mdListGuideGrantees,
+  mdListGuides,
+  mdListGuideVersions,
+  type MotherDuckGuideSummaryRow,
+} from '@duckdbfan/drizzle-duckdb';
+
+const [guide] = await db.execute<MotherDuckGuideSummaryRow>(sql`
+  select * from ${mdListGuides({
+    topic: 'sales',
+    reference: {
+      type: 'catalog',
+      url: 'md:sales',
+      schema: 'main',
+      table: 'orders',
+    },
+    limit: 10,
+  })}
+  order by updated_at desc
+`);
+if (guide) {
+  const [detail] = await db.execute(sql`select * from ${mdGetGuide(guide.id)}`);
+  const versions = await db.execute(
+    sql`select * from ${mdListGuideVersions(guide.id)}`
+  );
+  const grants = await db.execute(
+    sql`select * from ${mdListGuideGrantees(guide.id)}`
+  );
+}
+```
+
+For a Dive, Flight or Guide reference, pass `{ type: 'dive', uuid: diveId }`, changing the type to `'flight'` or `'guide'` as needed. Both list helpers accept `limit` and `offset`.
+
+`mdGetGuide(id, version?)` returns the content and references for the requested version, defaulting to the latest. In `MotherDuckGuideDetailRow`, `version` identifies that content and `current_version` identifies the latest version. History rows use `MotherDuckGuideVersionRow`.
+
+The summary's `access` field alone cannot tell you which users and roles can read the Guide. `mdListGuideGrantees(id)` returns `MotherDuckGuideGranteeRow` rows with `grantee_name`, `grantee_type` and `privilege`, like [SHOW GRANTS ON GUIDE](https://motherduck.com/docs/key-tasks/guides/#choose-who-can-open-a-guide).
+
 ## MotherDuck Flight table functions
 
 Use the Flight helper functions when creating, listing, updating, running, or
@@ -394,7 +439,7 @@ must be provided".
 any other key. `mdGetFlightVersion()` returns the version's chart in a
 `metadata` MAP column. `db.execute` returns MAP values as key and value
 entries, so select `metadata['chart']` to read it as a string.
-`mdListFlightVersions()` does not return `metadata`.
+Use `MotherDuckFlightVersionSummaryRow` for `mdListFlightVersions()`. Only `mdGetFlightVersion()` returns the full `MotherDuckFlightVersionRow` with `source_code`, `requirements_txt` and, on current clients, `metadata`. The native client returns `config` as an array of key and value entries too.
 
 ```typescript
 import {

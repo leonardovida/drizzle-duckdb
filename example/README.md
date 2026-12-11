@@ -24,9 +24,8 @@ Scripts that write files put them under the OS temp directory. The MotherDuck re
 The script:
 
 - Connects to MotherDuck via `md:` with a `standard` connection pool.
-- Reads the built-in `sample_data.nyc.taxi` share (taxi rides from November 2020, attached by default).
-- Builds a temporary `taxi_sample` view limited to 100k rows and runs builder and raw SQL queries against it one at a time.
-- Runs three queries in parallel against the shared table, because temp views exist only on the connection that created them.
+- Uses `sample_data.nyc.taxi` if attached. Otherwise it reads the public NYC TLC yellow taxi Parquet file for November 2020 through MotherDuck.
+- Builds a typed subquery limited to 100,000 rows. Both the sequential analysis and the three parallel queries can use it on any pooled connection.
 - Closes the pool and instance with `db.close()`.
 
 ## MotherDuck read scaling

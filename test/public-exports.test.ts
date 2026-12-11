@@ -64,6 +64,7 @@ test('the runtime exports of the package entry point are pinned', () => {
       "duckDbTime",
       "duckDbTimestamp",
       "duckDbUnion",
+      "duckDbVariant",
       "duckLakeMergeAdjacentFiles",
       "executeArraysOnClient",
       "executeArrowOnClient",
@@ -91,6 +92,7 @@ test('the runtime exports of the package entry point are pinned', () => {
       "mdGetFlightLogs",
       "mdGetFlightRun",
       "mdGetFlightVersion",
+      "mdGetGuide",
       "mdIsRoleInSession",
       "mdListDiveGrantees",
       "mdListDiveVersions",
@@ -100,6 +102,9 @@ test('the runtime exports of the package entry point are pinned', () => {
       "mdListFlightRuns",
       "mdListFlightVersions",
       "mdListFlights",
+      "mdListGuideGrantees",
+      "mdListGuideVersions",
+      "mdListGuides",
       "mdListRoleMembers",
       "mdListRoles",
       "mdListRolesGrantedToRole",
@@ -114,6 +119,7 @@ test('the runtime exports of the package entry point are pinned', () => {
       "mdUpdateFlight",
       "median",
       "migrate",
+      "motherDuckReadAvro",
       "motherDuckReadCsvAuto",
       "motherDuckReadJsonAuto",
       "motherDuckReadParquet",
@@ -157,6 +163,7 @@ test('the runtime exports of the helpers entry point are pinned', () => {
       "duckDbTime",
       "duckDbTimestamp",
       "duckDbUnion",
+      "duckDbVariant",
     ]
   `);
 });

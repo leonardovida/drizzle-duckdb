@@ -2,8 +2,8 @@
   "name": "@duckdbfan/drizzle-duckdb",
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
-  "version": "3.0.0-rc.5",
-  "description": "A drizzle ORM client for use with DuckDB. Based on drizzle's Postgres client.",
+  "version": "3.0.0-rc.6",
+  "description": "TypeScript driver for Drizzle ORM with DuckDB, MotherDuck and DuckLake. Query Parquet, stream results, bulk load rows and introspect schemas.",
   "type": "module",
   "scripts": {
     "build": "bun build --target=node ./src/index.ts --outfile=./dist/index.mjs --packages=external && bun build --target=node ./src/helpers.ts --outfile=./dist/helpers.mjs --packages=external && bun build --target=node ./src/bin/duckdb-introspect.ts --outfile=./dist/duckdb-introspect.mjs --packages=external && bun run build:declarations",
@@ -54,7 +54,8 @@
       "import": "./dist/helpers.mjs",
       "default": "./dist/helpers.mjs"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./llms.txt": "./docs/llms.txt"
   },
   "sideEffects": false,
   "publishConfig": {
@@ -71,6 +72,9 @@
     "duckdb",
     "motherduck",
     "ducklake",
+    "parquet",
+    "drizzle-duckdb",
+    "schema-introspection",
     "orm",
     "sql",
     "typescript",
@@ -84,6 +88,7 @@
   },
   "homepage": "https://github.com/leonardovida/drizzle-duckdb#readme",
   "files": [
+    "docs/llms.txt",
     "dist/*.mjs",
     "dist/**/*.d.ts"
   ],

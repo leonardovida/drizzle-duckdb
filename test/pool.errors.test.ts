@@ -23,12 +23,7 @@ describe('Pool Error Conditions', () => {
   test('double close is idempotent', async () => {
     const pool = createDuckDBConnectionPool(instance, { size: 2 });
     await pool.close();
-    // Second close should not throw - just verify it completes
-    try {
-      await pool.close();
-    } catch {
-      // Some implementations may throw on double close, which is acceptable
-    }
+    await expect(pool.close()).resolves.toBeUndefined();
   });
 
   test('waiters are rejected when pool closes', async () => {
