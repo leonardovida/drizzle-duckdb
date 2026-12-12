@@ -21,10 +21,8 @@
  * - Early exit when no transformation is required
  */
 
-// The full entry point loads every SQL grammar, even for an in-memory SELECT.
-import nodeSqlParser from 'node-sql-parser/build/postgresql.js';
-const { Parser } = nodeSqlParser;
-import type { AST } from 'node-sql-parser';
+import { createRequire } from 'node:module';
+import type { AST, Parser } from 'node-sql-parser';
 
 import {
   dollarTagAt,
@@ -36,7 +34,18 @@ import { qualifyJoinColumns } from './visitors/column-qualifier.ts';
 import { rewriteGenerateSeriesAliases } from './visitors/generate-series-alias.ts';
 import { hoistUnionWith } from './visitors/union-with-hoister.ts';
 
-const parser = new Parser();
+// sqlToQuery is synchronous. Load the PostgreSQL grammar only for the first
+// structural rewrite. Normal queries and first-dimension bounds skip it.
+let parser: Parser | undefined;
+function getParser(): Parser {
+  if (!parser) {
+    const require = createRequire(import.meta.url);
+    const grammar =
+      require('node-sql-parser/build/postgresql.js') as typeof import('node-sql-parser');
+    parser = new grammar.Parser();
+  }
+  return parser;
+}
 
 export type TransformResult = {
   sql: string;
@@ -63,15 +72,13 @@ const conservativeTransformCache = new TransformCache();
 function getCachedOrTransform(
   query: string,
   transform: () => TransformResult,
-  cache = transformCache
+  cache: TransformCache
 ): TransformResult {
   const cached = cache.get(query);
   if (cached) {
-    if (cache.newest !== query) {
-      cache.delete(query);
-      cache.set(query, cached);
-      cache.newest = query;
-    }
+    cache.delete(query);
+    cache.set(query, cached);
+    cache.newest = query;
     return cached;
   }
 
@@ -332,6 +339,13 @@ export function transformSQL(
   query: string,
   options: { qualifyJoinColumns?: boolean } = {}
 ): TransformResult {
+  const cache =
+    options.qualifyJoinColumns === false
+      ? conservativeTransformCache
+      : transformCache;
+  // The newest entry already has the right LRU position. Repeated queries
+  // can skip every pattern scan, including those over long SQL strings.
+  if (cache.newest === query) return cache.get(query)!;
   const needsArrayTransform = ARRAY_BOUNDS_PATTERN.test(query);
   const needsJoinTransform =
     options.qualifyJoinColumns !== false &&
@@ -386,9 +400,7 @@ export function transformSQL(
       });
       return needsArrayTransform ? rewriteRemainingArrayBounds(result) : result;
     },
-    options.qualifyJoinColumns === false
-      ? conservativeTransformCache
-      : transformCache
+    cache
   );
 }
 
@@ -417,6 +429,7 @@ function transformWithAst(
     needsGenerateSeriesTransform: boolean;
   }
 ): TransformResult {
+  const parser = getParser();
   try {
     const ast = parser.astify(query, { database: 'PostgreSQL' });
 

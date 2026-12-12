@@ -1,5 +1,6 @@
 import {
   DuckDBTypeId,
+  type DuckDBDecimalType,
   type DuckDBType,
   type DuckDBValue,
   type DuckDBValueConverter,
@@ -13,62 +14,121 @@ export type DataChunkLike = {
   getColumnVector?: (columnIndex: number) => {
     type: DuckDBType;
     getItem: (rowIndex: number) => DuckDBValue;
+    getScaledValue?: (rowIndex: number) => number | bigint | null;
   };
   convertRows: <T>(converter: DuckDBValueConverter<T>) => (T | null)[][];
 };
 
 // These vectors already produce the same primitive (or null) as the JS
-// converter. In particular, keep BIGINT as bigint and DECIMAL on the codec path.
+// converter. In particular, keep BIGINT as bigint.
 const primitiveTypes = new Set([
   DuckDBTypeId.BOOLEAN,
   DuckDBTypeId.TINYINT,
   DuckDBTypeId.SMALLINT,
   DuckDBTypeId.INTEGER,
   DuckDBTypeId.BIGINT,
+  DuckDBTypeId.HUGEINT,
   DuckDBTypeId.UTINYINT,
   DuckDBTypeId.USMALLINT,
   DuckDBTypeId.UINTEGER,
   DuckDBTypeId.UBIGINT,
+  DuckDBTypeId.UHUGEINT,
   DuckDBTypeId.FLOAT,
   DuckDBTypeId.DOUBLE,
   DuckDBTypeId.VARCHAR,
 ]);
 
-/** Look up each vector once per chunk, instead of once per cell. */
-export function readChunkRows(
-  chunk: DataChunkLike,
-  converter: DuckDBValueConverter<JS>
-): unknown[][] {
-  const { rowCount, columnCount } = chunk;
-  if (!chunk.getColumnVector || columnCount === undefined || rowCount < 2) {
-    return chunk.convertRows(converter);
+/** Indexed results can be walked again without retaining every chunk's vectors. */
+export interface ResultChunks {
+  rowCount: number;
+  chunkCount: number;
+  first?: DataChunkLike;
+  getChunk(index: number): DataChunkLike;
+}
+
+function firstChunk(this: ResultChunks) {
+  return this.first!;
+}
+
+export function singleChunk(chunk: DataChunkLike): ResultChunks {
+  return {
+    rowCount: chunk.rowCount,
+    chunkCount: 1,
+    first: chunk,
+    getChunk: firstChunk,
+  };
+}
+
+// One conversion to base 10 instead of a bigint power, division and remainder
+// for every DECIMAL. DuckDB's scale includes trailing zeroes.
+export function decimalText(value: bigint | number, scale: number): string {
+  const digits = String(value);
+  if (scale === 0) return digits;
+  const point = digits.length - scale;
+  const sign = digits[0] === '-' ? 1 : 0;
+  if (point > sign) return digits.slice(0, point) + '.' + digits.slice(point);
+  return (sign ? '-0.' : '0.') + digits.slice(sign).padStart(scale, '0');
+}
+
+type ChunkVector = ReturnType<NonNullable<DataChunkLike['getColumnVector']>>;
+
+/** Primitive columns can call getItem directly. */
+function columnReader(
+  vector: ChunkVector,
+  converter: DuckDBValueConverter<JS>,
+  exact: boolean
+) {
+  const { type } = vector;
+  if (primitiveTypes.has(type.typeId)) return undefined;
+  if (exact && type.typeId === DuckDBTypeId.DECIMAL && vector.getScaledValue) {
+    const { scale } = type as DuckDBDecimalType;
+    return (row: number) => {
+      const value = vector.getScaledValue!(row);
+      return value === null ? null : decimalText(value, scale);
+    };
   }
-  const rows = new Array<unknown[]>(rowCount);
-  for (let row = 0; row < rowCount; row++) rows[row] = new Array(columnCount);
-  for (let column = 0; column < columnCount; column++) {
-    const vector = chunk.getColumnVector(column);
-    const { type } = vector;
-    const primitive = primitiveTypes.has(type.typeId);
-    for (let row = 0; row < rowCount; row++) {
-      const value = vector.getItem(row);
-      rows[row]![column] = primitive
-        ? value
-        : converter(value, type, converter);
+  return (row: number) => converter(vector.getItem(row), type, converter);
+}
+
+export function readChunkRows(
+  chunks: ResultChunks,
+  converter: DuckDBValueConverter<JS>,
+  exact: boolean
+): unknown[][] {
+  const rows = new Array<unknown[]>(chunks.rowCount);
+  let offset = 0;
+  for (let i = 0; i < chunks.chunkCount; i++) {
+    const chunk = chunks.getChunk(i);
+    const { rowCount, columnCount } = chunk;
+    if (!chunk.getColumnVector || columnCount === undefined) {
+      for (const row of chunk.convertRows(converter)) rows[offset++] = row;
+      continue;
     }
+    for (let row = 0; row < rowCount; row++)
+      rows[offset + row] = new Array(columnCount);
+    for (let column = 0; column < columnCount; column++) {
+      const vector = chunk.getColumnVector(column);
+      const read = columnReader(vector, converter, exact);
+      for (let row = 0; row < rowCount; row++) {
+        rows[offset + row]![column] = read ? read(row) : vector.getItem(row);
+      }
+    }
+    offset += rowCount;
   }
   return rows;
 }
 
-/** Raw execute() needs objects only. Avoid allocating an array for every row. */
+/** Raw execute() and object streams need no intermediate positional rows. */
 export function readChunkObjects(
-  chunks: DataChunkLike[],
+  chunks: ResultChunks,
   names: string[],
-  converter: DuckDBValueConverter<JS>
+  converter: DuckDBValueConverter<JS>,
+  exact: boolean
 ): Record<string, unknown>[] {
-  const count = chunks.reduce((sum, chunk) => sum + chunk.rowCount, 0);
-  const rows = new Array<Record<string, unknown>>(count);
+  const rows = new Array<Record<string, unknown>>(chunks.rowCount);
   let offset = 0;
-  for (const chunk of chunks) {
+  for (let i = 0; i < chunks.chunkCount; i++) {
+    const chunk = chunks.getChunk(i);
     const { rowCount } = chunk;
     if (!chunk.getColumnVector) {
       for (const values of chunk.convertRows(converter)) {
@@ -84,15 +144,19 @@ export function readChunkObjects(
     for (let column = 0; column < names.length; column++) {
       const name = names[column]!;
       const vector = chunk.getColumnVector(column);
-      const { type } = vector;
-      const primitive = primitiveTypes.has(type.typeId);
-      for (let row = 0; row < rowCount; row++) {
-        const value = vector.getItem(row);
-        assignOwnProperty(
-          rows[offset + row]!,
-          name,
-          primitive ? value : converter(value, type, converter)
-        );
+      const read = columnReader(vector, converter, exact);
+      if (name === '__proto__') {
+        for (let row = 0; row < rowCount; row++) {
+          assignOwnProperty(
+            rows[offset + row]!,
+            name,
+            read ? read(row) : vector.getItem(row)
+          );
+        }
+      } else {
+        for (let row = 0; row < rowCount; row++) {
+          rows[offset + row]![name] = read ? read(row) : vector.getItem(row);
+        }
       }
     }
     offset += rowCount;
@@ -102,30 +166,26 @@ export function readChunkObjects(
 
 /** Fill the final column arrays directly, including across chunk boundaries. */
 export function readChunkColumns(
-  chunks: DataChunkLike[],
+  chunks: ResultChunks,
   columnCount: number,
-  converter: DuckDBValueConverter<JS>
+  converter: DuckDBValueConverter<JS>,
+  exact: boolean
 ): unknown[][] {
-  const count = chunks.reduce((sum, chunk) => sum + chunk.rowCount, 0);
   const columns = Array.from(
     { length: columnCount },
-    () => new Array<unknown>(count)
+    () => new Array<unknown>(chunks.rowCount)
   );
   let offset = 0;
-  for (const chunk of chunks) {
+  for (let i = 0; i < chunks.chunkCount; i++) {
+    const chunk = chunks.getChunk(i);
     const { rowCount } = chunk;
     if (chunk.getColumnVector) {
       for (let column = 0; column < columnCount; column++) {
         const values = columns[column]!;
         const vector = chunk.getColumnVector(column);
-        const { type } = vector;
-        const primitive = primitiveTypes.has(type.typeId);
-        for (let row = 0; row < rowCount; row++) {
-          const value = vector.getItem(row);
-          values[offset + row] = primitive
-            ? value
-            : converter(value, type, converter);
-        }
+        const read = columnReader(vector, converter, exact);
+        for (let row = 0; row < rowCount; row++)
+          values[offset + row] = read ? read(row) : vector.getItem(row);
       }
     } else {
       const rows = chunk.convertRows(converter);

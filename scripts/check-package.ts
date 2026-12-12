@@ -48,6 +48,10 @@ const db = await drizzle(':memory:', { pool: false, decimalMode: 'string' });
 try {
   const rows = await db.execute(sql\`select 42::integer as answer\`);
   if (rows[0]?.answer !== 42) throw new Error('Packed consumer returned incorrect result');
+  // The SQL parser is loaded lazily. Exercise a structural rewrite from the
+  // installed ESM entry point, where a missing runtime dependency would fail.
+  const series = await db.execute(sql\`select n from generate_series(1, 2) as n order by n\`);
+  if (series[0]?.n !== 1n || series[1]?.n !== 2n) throw new Error('Packed generate_series rewrite failed');
   await db.execute(sql\`create table consumer_items(id integer, items integer[], created_at timestamp)\`);
   await db.insert(table).values({ id: 1, values: [1, 2], createdAt: new Date('2024-01-01T00:00:00Z') });
   const [row] = await db.select().from(table);

@@ -26,7 +26,15 @@ Settings and query patterns that affect DuckDB throughput and latency.
 const count = await db.appendRows(events, rows); // number of rows appended
 ```
 
-Large batches of matching `INTEGER`, `BIGINT`, `DOUBLE`, `BOOLEAN` and `VARCHAR` columns can use DuckDB data chunks. This cuts the number of calls into the native client. If a value needs a cast or a database default, the driver switches to row appends for the rest of the batch. You can measure this path with `bun run perf:run -- test/perf/append.bench.ts`.
+For batches of at least 512 rows, the driver can group compatible values into DuckDB data chunks. This cuts the number of calls into the native client. Use the JavaScript types below to keep the whole batch on this path.
+
+| DuckDB column                                                | JavaScript value                                |
+| ------------------------------------------------------------ | ----------------------------------------------- |
+| `TINYINT`, `SMALLINT`, `INTEGER` and their unsigned variants | An integer `number` in the column's range       |
+| `BIGINT`, `UBIGINT`                                          | A `bigint` in the column's range                |
+| `DOUBLE`, `BOOLEAN`, `VARCHAR`                               | A `number`, `boolean` or `string`, respectively |
+
+Nulls work on this path. If a value needs a cast or a database default, DuckDB handles the current chunk and the rest of the batch through row appends. Out-of-range integers still raise conversion errors. To compare numeric and mixed-width integer loads, run `bun run perf:run -- test/perf/append.bench.ts`.
 
 - Row objects use the same keys as `db.insert()`. Missing keys take the column default, including `$defaultFn()` values.
 - There is no `RETURNING` and no `ON CONFLICT`. Use `db.insert()` for those.
@@ -92,27 +100,28 @@ Run `bun run perf:run -- test/perf/paired.bench.ts -t concurrency` to compare ei
 
 ## Streaming Large Results
 
-For queries returning many rows, use streaming to avoid memory pressure.
+For queries returning many rows, process each batch before asking for the next one. Saving all the batches in an array keeps the entire result in memory. A smaller `rowsPerChunk` limits the size of each batch your code receives. DuckDB may still fetch a larger native chunk. On pg_duckdb, the client materializes the query before the driver splits the result.
 
 ### Batch Streaming
 
 ```typescript
 import { sql } from 'drizzle-orm';
 
-// Stream 100,000 rows per batch
-for await (const rows of db.executeBatches(sql`SELECT * FROM large_table`, {
-  rowsPerChunk: 100000,
-})) {
-  // Process each chunk of mapped rows
+// Keep exact amounts as text without casting every column to VARCHAR.
+const query = sql`select id, amount from invoices`;
+for await (const rows of db.executeBatches<{ id: bigint; amount: string }>(
+  query,
+  { rowsPerChunk: 10_000, decimalMode: 'string' }
+)) {
   for (const row of rows) {
-    processRow(row);
+    processInvoice(row.id, row.amount);
   }
 }
 ```
 
 ### Raw Array Streaming
 
-For maximum performance with large datasets:
+Choose positional rows if the next step already accepts arrays. Both native streaming APIs convert directly to their requested row shape.
 
 ```typescript
 // Stream raw arrays (no object mapping overhead)
@@ -145,7 +154,7 @@ Run `bun run perf:run` to compare native rows, raw objects, builders, columnar o
 
 Use `bun run perf:compare -- --fail-on-regression old.json new.json` to reject missing measurements or a throughput drop beyond the threshold and reported uncertainty. Both inputs accept `action-bench.json` or raw Vitest reports under `perf-results/`. For repeated runs, pass comma-separated paths on each side, such as `old1.json,old2.json new1.json,new2.json`. `--allow-new` permits added benchmarks, while removed benchmarks still fail. Pull requests measure their base revision on the same runner before applying this gate. Historical action reports use a `105.2631579%` worsening ratio for a 5% throughput drop and report alerts without independently failing the job.
 
-After building, run `node --expose-gc scripts/measure-memory.ts` with Node 24 or newer for separate-process memory comparisons. It saves RSS observations and checksums in `perf-results/memory.json`. RSS is sampled, so observed peaks are lower bounds. Latency alone does not establish memory efficiency.
+After building, run `node --expose-gc scripts/measure-memory.ts` with Node 24 or newer for separate-process memory comparisons. It saves RSS observations and checksums in `perf-results/memory.json`. The `stream` and `objects` cases read the same rows in positional and object batches. RSS is sampled, so observed peaks are lower bounds.
 
 Pools expose `pool.stats()` for current leases, idle connections, pending creation, queue depth, queue wait time, timeouts and recycling. Measure these counters before changing the pool size.
 

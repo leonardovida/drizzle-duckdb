@@ -12,7 +12,14 @@ import { bigint, doublePrecision, pgTable, text } from 'drizzle-orm/pg-core';
 const packageName = '@duckdbfan/drizzle-duckdb';
 const { drizzle } = (await import(packageName)) as typeof Driver;
 
-const modes = ['native', 'raw', 'builder', 'columnar', 'stream'] as const;
+const modes = [
+  'native',
+  'raw',
+  'builder',
+  'columnar',
+  'stream',
+  'objects',
+] as const;
 type Mode = (typeof modes)[number];
 const mode = process.argv[2] as Mode | undefined;
 if (!mode) {
@@ -85,6 +92,14 @@ if (!mode) {
         observe();
         count += rows.rows.length;
         checksum += rows.rows.reduce((sum, row) => sum + Number(row[0]), 0);
+      }
+    } else if (mode === 'objects') {
+      for await (const rows of db.executeBatches(query, {
+        rowsPerChunk: 10000,
+      })) {
+        observe();
+        count += rows.length;
+        checksum += rows.reduce((sum, row) => sum + Number(row.id), 0);
       }
     } else {
       const rows =

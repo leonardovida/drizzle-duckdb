@@ -350,6 +350,22 @@ describe('transformation cache', () => {
     expect(stats3.size).toBe(1);
   });
 
+  it('keeps the most recent rewrite separate for each join policy and clears both', () => {
+    const query =
+      'SELECT array_upper("a"."xs", 1) FROM "a" LEFT JOIN "b" ON "id" = "id"';
+    const conservative = () =>
+      transformSQL(query, { qualifyJoinColumns: false });
+    const qualified = transformSQL(query);
+    const plain = conservative();
+    expect(qualified.sql).toContain('"b"."id"');
+    expect(plain.sql).toContain('ON "id" = "id"');
+    expect(transformSQL(query)).toEqual(qualified);
+    expect(conservative()).toEqual(plain);
+    clearTransformCache();
+    expect(conservative()).toEqual(plain);
+    expect(transformSQL(query)).toEqual(qualified);
+  });
+
   it('clears cache when requested', () => {
     const sql = 'SELECT * FROM "a" LEFT JOIN "b" ON "id" = "id"';
     transformSQL(sql);
