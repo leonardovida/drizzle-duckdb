@@ -1,6 +1,7 @@
 import {
   blobValue,
   DuckDBDataChunk,
+  DuckDBDecimalValue,
   DuckDBMaterializedResult,
   DuckDBTypeId,
   DuckDBVector,
@@ -40,6 +41,9 @@ import {
   readChunkObjects,
   readChunkColumns,
   type DataChunkLike,
+  type ResultChunks,
+  decimalText,
+  singleChunk,
 } from './sql/chunk-reader.ts';
 
 export type DuckDBExecutionClient = DuckDBConnection | PgDuckClient;
@@ -807,8 +811,9 @@ function containsFlooredTimestamp(type: DuckDBType): boolean {
  * value, so results without timestamps keep node-api's converter. Chunks that
  * do not expose their column types get the flooring converter.
  */
-function jsConverterFor(chunks: DataChunkLike[]): DuckDBValueConverter<JS> {
-  const chunk = chunks[0];
+function jsConverterFor(
+  chunk: DataChunkLike | undefined
+): DuckDBValueConverter<JS> {
   const count = chunk?.columnCount;
   if (
     !chunk ||
@@ -836,10 +841,15 @@ const PerColumnValueConverter: DuckDBValueConverter<JS> = (value, type) =>
     ? JsonDuckDBValueConverter(value, type, JsonDuckDBValueConverter)
     : JSValueConverter(value, type, JSValueConverter);
 
-/**
- * Read top-level DECIMAL values as their exact text, which a double would
- * round, for example DECIMAL(38,10). Nested values keep `converter`.
- */
+/** Fallback for nested values and clients without scaled decimal vectors. */
+function exactDecimal(value: DuckDBValue): string | null {
+  if (value === null) return null;
+  return value instanceof DuckDBDecimalValue
+    ? decimalText(value.value, value.scale)
+    : String(value);
+}
+
+/** Numeric columns request exact top-level values. String mode includes nested values. */
 function withExactDecimals(
   converter: DuckDBValueConverter<JS>,
   recursive = false,
@@ -847,15 +857,11 @@ function withExactDecimals(
 ): DuckDBValueConverter<JS> {
   const nested: DuckDBValueConverter<JS> = (value, type) =>
     type.typeId === DuckDBTypeId.DECIMAL
-      ? value === null
-        ? null
-        : String(value)
+      ? exactDecimal(value)
       : base(value, type, nested);
   return (value, type) =>
     type.typeId === DuckDBTypeId.DECIMAL
-      ? value === null
-        ? null
-        : String(value)
+      ? exactDecimal(value)
       : recursive && !JSON_RESULT_TYPE_IDS.has(type.typeId)
         ? nested(value, type, nested)
         : converter(value, type, converter);
@@ -875,52 +881,53 @@ function findDecimalColumns(result: ResultTypeMetadataLike): number[] {
   return columns;
 }
 
-function combineChunkRows(
-  chunks: DataChunkLike[],
-  converter: DuckDBValueConverter<JS>
-): unknown[][] {
-  if (chunks.length === 1) return readChunkRows(chunks[0]!, converter);
-  const rows = new Array<unknown[]>(
-    chunks.reduce((total, chunk) => total + chunk.rowCount, 0)
-  );
-  let offset = 0;
-  for (const chunk of chunks) {
-    const converted = readChunkRows(chunk, converter);
-    for (let i = 0; i < converted.length; i++) rows[offset++] = converted[i]!;
-  }
-  return rows;
+function indexedChunks(result: DuckDBMaterializedResult): ResultChunks {
+  const count = result.chunkCount;
+  if (count === 1) return singleChunk(result.getChunk(0));
+  const first = count ? result.getChunk(0) : undefined;
+  return {
+    rowCount: result.rowCount,
+    first,
+    chunkCount: count,
+    getChunk: (i) => (i === 0 ? first! : result.getChunk(i)),
+  };
 }
 
 /**
- * Fetch only once. A second read would see an exhausted result, so retry
- * conversion on the same chunks if a client lacks a precise text converter.
+ * A streaming cursor can only be consumed once. Keep its fetched chunks for
+ * conversion retries. A materialized result supports repeatable indexed reads.
  */
 async function readResultChunks<T>(
   result: ResultTypeMetadataLike &
     Required<Pick<ResultChunksLike, 'fetchAllChunks'>>,
-  convert: (chunks: DataChunkLike[], converter: DuckDBValueConverter<JS>) => T,
+  convert: (
+    chunks: ResultChunks,
+    converter: DuckDBValueConverter<JS>,
+    exact: boolean
+  ) => T,
   exactDecimals = false,
   recursiveDecimals = false
 ): Promise<T> {
   try {
-    // run() has already materialized these chunks. Reading by index avoids
-    // a worker round trip per chunk and another fetch to discover EOF.
-    // Streaming results must keep using fetchChunk() for backpressure.
-    let chunks: DataChunkLike[];
+    let chunks: ResultChunks;
     if (result instanceof DuckDBMaterializedResult && !result.isStreaming) {
-      const count = result.chunkCount;
-      chunks = new Array(count);
-      for (let i = 0; i < count; i++) chunks[i] = result.getChunk(i);
+      chunks = indexedChunks(result);
     } else {
-      chunks = await result.fetchAllChunks();
+      const fetched = await result.fetchAllChunks();
+      chunks = {
+        rowCount: fetched.reduce((sum, chunk) => sum + chunk.rowCount, 0),
+        first: fetched[0],
+        chunkCount: fetched.length,
+        getChunk: (i) => fetched[i]!,
+      };
     }
-    const js = jsConverterFor(chunks);
+    const js = jsConverterFor(chunks.first);
+    const exact = exactDecimals || recursiveDecimals;
     const finish = (converter: DuckDBValueConverter<JS>) =>
       convert(
         chunks,
-        exactDecimals || recursiveDecimals
-          ? withExactDecimals(converter, recursiveDecimals, js)
-          : converter
+        exact ? withExactDecimals(converter, recursiveDecimals, js) : converter,
+        exact
       );
     if (prefersJsonMaterialization(result)) {
       try {
@@ -955,7 +962,7 @@ async function materializeResultRows(
       exactDecimals || recursiveDecimals ? findDecimalColumns(result) : [];
     const rows = await readResultChunks(
       result,
-      combineChunkRows,
+      readChunkRows,
       exactDecimalColumns.length > 0,
       recursiveDecimals
     );
@@ -990,11 +997,34 @@ type StreamResultLike = ResultTypeMetadataLike &
     closeSync?: () => void;
   };
 
-async function* yieldChunkRows(
+type Batch<Row> = { columns: string[]; rows: Row[] };
+type BatchReader<Row> = {
+  read: (
+    chunks: ResultChunks,
+    columns: string[],
+    converter: DuckDBValueConverter<JS>,
+    exact: boolean
+  ) => Row[];
+  fromArrays: (columns: string[], rows: unknown[][]) => Row[];
+};
+
+const rawBatchReader: BatchReader<unknown[]> = {
+  read: (chunks, _columns, converter, exact) =>
+    readChunkRows(chunks, converter, exact),
+  fromArrays: (_columns, rows) => rows,
+};
+const objectBatchReader: BatchReader<RowData> = {
+  read: readChunkObjects,
+  fromArrays: mapRowsToObjects,
+};
+
+async function* yieldChunkRows<Row>(
   fetchChunk: () => Promise<DataChunkLike | null>,
+  reader: BatchReader<Row>,
+  columns: string[],
   preferJson: boolean,
   exactDecimals = false
-): AsyncGenerator<unknown[][], void, void> {
+): AsyncGenerator<Row[], void, void> {
   let useJson = preferJson;
   let yieldedRows = false;
   const jsonConverter = exactDecimals
@@ -1008,10 +1038,11 @@ async function* yieldChunkRows(
       return;
     }
 
-    let rows: unknown[][] | undefined;
+    const chunks = singleChunk(chunk);
+    let rows: Row[] | undefined;
     if (useJson) {
       try {
-        rows = readChunkRows(chunk, jsonConverter);
+        rows = reader.read(chunks, columns, jsonConverter, exactDecimals);
       } catch (error) {
         // Earlier chunks used string values. Switching now would mix formats.
         if (yieldedRows) {
@@ -1023,10 +1054,10 @@ async function* yieldChunkRows(
 
     if (rows === undefined) {
       if (!jsConverter) {
-        const js = jsConverterFor([chunk]);
+        const js = jsConverterFor(chunk);
         jsConverter = exactDecimals ? withExactDecimals(js, true, js) : js;
       }
-      rows = readChunkRows(chunk, jsConverter);
+      rows = reader.read(chunks, columns, jsConverter, exactDecimals);
     }
     yieldedRows = true;
     yield rows;
@@ -1073,7 +1104,8 @@ async function executeMaterialized<T>(
         const columns = resolveResultColumns(result);
         return readResultChunks<T>(
           result,
-          (chunks, converter) => fromChunks(chunks, columns, converter),
+          (chunks, converter, exact) =>
+            fromChunks(chunks, columns, converter, exact),
           options.exactDecimals,
           recursive
         );
@@ -1348,16 +1380,21 @@ function resolveRowsPerChunk(
   return normalizePositiveInteger(options?.rowsPerChunk, 100_000);
 }
 
-async function* chunkRowStream(
-  rowStream: AsyncIterable<unknown[][]> | Iterable<unknown[][]>,
+async function* chunkRowStream<Row>(
+  rowStream: AsyncIterable<Row[]> | Iterable<Row[]>,
   columns: string[],
-  rowsPerChunk: number
-): AsyncGenerator<ExecuteBatchesRawChunk, void, void> {
-  let rows: unknown[][] = [];
+  rowsPerChunk: number,
+  ownsRows = false
+): AsyncGenerator<Batch<Row>, void, void> {
+  let rows: Row[] = [];
   for await (const chunk of rowStream) {
-    for (const row of chunk) {
-      rows.push(row);
-      if (rows.length >= rowsPerChunk) {
+    if (ownsRows && rows.length === 0 && chunk.length === rowsPerChunk) {
+      yield { columns, rows: chunk };
+      continue;
+    }
+    for (let i = 0; i < chunk.length; i++) {
+      rows.push(chunk[i]!);
+      if (rows.length === rowsPerChunk) {
         yield { columns, rows };
         rows = [];
       }
@@ -1366,15 +1403,28 @@ async function* chunkRowStream(
   if (rows.length > 0) yield { columns, rows };
 }
 
-async function* streamRawBatches(
+/** pg and older clients return arrays. Map one user batch at a time. */
+async function* batchArrays<Row>(
+  input: AsyncIterable<unknown[][]> | Iterable<unknown[][]>,
+  reader: BatchReader<Row>,
+  columns: string[],
+  rowsPerChunk: number
+): AsyncGenerator<Batch<Row>, void, void> {
+  for await (const batch of chunkRowStream(input, columns, rowsPerChunk)) {
+    yield { columns, rows: reader.fromArrays(columns, batch.rows) };
+  }
+}
+
+async function* streamBatches<Row>(
+  reader: BatchReader<Row>,
   client: DuckDBClientLike,
   query: string,
   params: unknown[],
   options: ExecuteInBatchesOptions = {}
-): AsyncGenerator<ExecuteBatchesRawChunk, void, void> {
+): AsyncGenerator<Batch<Row>, void, void> {
   yield* withConnectionStream(
     client,
-    async function* (connection): AsyncGenerator<ExecuteBatchesRawChunk> {
+    async function* (connection): AsyncGenerator<Batch<Row>> {
       const rowsPerChunk = resolveRowsPerChunk(options);
 
       if (isPgDuckClient(connection)) {
@@ -1385,7 +1435,7 @@ async function* streamRawBatches(
         );
         // pg materializes before batching. Native readers supply async
         // batches, but both paths share output boundaries and final flushing.
-        yield* chunkRowStream([rows], columns, rowsPerChunk);
+        yield* batchArrays([rows], reader, columns, rowsPerChunk);
         return;
       }
 
@@ -1402,6 +1452,7 @@ async function* streamRawBatches(
           types
         )) as StreamResultLike;
         yield* streamNodeApiResult(
+          reader,
           connection,
           result,
           rowsPerChunk,
@@ -1418,12 +1469,13 @@ async function* streamRawBatches(
   );
 }
 
-async function* streamNodeApiResult(
+async function* streamNodeApiResult<Row>(
+  reader: BatchReader<Row>,
   connection: DuckDBConnection,
   result: StreamResultLike,
   rowsPerChunk: number,
   exactDecimals = false
-): AsyncGenerator<ExecuteBatchesRawChunk, void, void> {
+): AsyncGenerator<Batch<Row>, void, void> {
   const columns = resolveResultColumns(result);
   const resultFetchChunk =
     typeof result.fetchChunk === 'function'
@@ -1452,9 +1504,10 @@ async function* streamNodeApiResult(
   try {
     if (fetchChunk) {
       yield* chunkRowStream(
-        yieldChunkRows(fetchChunk, prefersJson, exactDecimals),
+        yieldChunkRows(fetchChunk, reader, columns, prefersJson, exactDecimals),
         columns,
-        rowsPerChunk
+        rowsPerChunk,
+        true
       );
       return;
     }
@@ -1462,8 +1515,9 @@ async function* streamNodeApiResult(
     if (preferJson) {
       let yieldedJsonRows = false;
       try {
-        for await (const chunk of chunkRowStream(
+        for await (const chunk of batchArrays(
           result.yieldRowsJson!(),
+          reader,
           columns,
           rowsPerChunk
         )) {
@@ -1478,7 +1532,7 @@ async function* streamNodeApiResult(
       }
     }
 
-    yield* chunkRowStream(result.yieldRowsJs(), columns, rowsPerChunk);
+    yield* batchArrays(result.yieldRowsJs(), reader, columns, rowsPerChunk);
   } catch (error) {
     throw wrapUnsupportedNodeApiTypeError(result, error);
   }
@@ -1493,8 +1547,14 @@ export async function* executeInBatches(
   params: unknown[],
   options: ExecuteInBatchesOptions = {}
 ): AsyncGenerator<RowData[], void, void> {
-  for await (const chunk of streamRawBatches(client, query, params, options)) {
-    yield mapRowsToObjects(chunk.columns, chunk.rows);
+  for await (const chunk of streamBatches(
+    objectBatchReader,
+    client,
+    query,
+    params,
+    options
+  )) {
+    yield chunk.rows;
   }
 }
 
@@ -1504,7 +1564,7 @@ export async function* executeInBatchesRaw(
   params: unknown[],
   options: ExecuteInBatchesOptions = {}
 ): AsyncGenerator<ExecuteBatchesRawChunk, void, void> {
-  yield* streamRawBatches(client, query, params, options);
+  yield* streamBatches(rawBatchReader, client, query, params, options);
 }
 
 /**
@@ -1548,8 +1608,13 @@ export async function executeArrowOnClient(
         const columns = resolveResultColumns(resultMetadata);
         return readResultChunks(
           resultMetadata,
-          (chunks, converter) => {
-            const values = readChunkColumns(chunks, columns.length, converter);
+          (chunks, converter, exact) => {
+            const values = readChunkColumns(
+              chunks,
+              columns.length,
+              converter,
+              exact
+            );
             const data: Record<string, unknown[]> = {};
             columns.forEach((name, index) =>
               assignOwnProperty(data, name, values[index])
@@ -1617,17 +1682,38 @@ function vectorCheck(
 ): ((value: unknown) => boolean) | undefined {
   if (type.alias) return undefined;
   switch (type.typeId) {
+    case DuckDBTypeId.TINYINT:
+      return integerRange(-128, 127);
+    case DuckDBTypeId.UTINYINT:
+      return integerRange(0, 255);
+    case DuckDBTypeId.SMALLINT:
+      return integerRange(-32_768, 32_767);
+    case DuckDBTypeId.USMALLINT:
+      return integerRange(0, 65_535);
+    case DuckDBTypeId.UINTEGER:
+      return integerRange(0, 4_294_967_295);
     case DuckDBTypeId.INTEGER:
       return (v) => typeof v === 'number' && (v | 0) === v;
     case DuckDBTypeId.DOUBLE:
       return (v) => typeof v === 'number' && !Object.is(v, -0);
     case DuckDBTypeId.BIGINT:
       return (v) => typeof v === 'bigint' && v >= INT64_MIN && v <= INT64_MAX;
+    case DuckDBTypeId.UBIGINT:
+      return (v) =>
+        typeof v === 'bigint' && v >= 0n && v <= 18_446_744_073_709_551_615n;
     case DuckDBTypeId.BOOLEAN:
       return (v) => typeof v === 'boolean';
     case DuckDBTypeId.VARCHAR:
       return (v) => typeof v === 'string';
   }
+}
+
+function integerRange(min: number, max: number) {
+  return (value: unknown) =>
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= min &&
+    value <= max;
 }
 
 /**
@@ -1646,9 +1732,15 @@ function appendVectorPrefix(
   const checks = types.map(vectorCheck);
   if (checks.some((check) => !check)) return 0;
   const size = DuckDBVector.standardSize();
+  // setColumns copies into DuckDB-owned vectors. Reuse the JS scratch arrays
+  // across full chunks, and trim only the final partial chunk.
+  const capacity = Math.min(rowCount, size);
+  const columns = types.map(() => new Array<unknown>(capacity));
   for (let start = 0; start < rowCount; start += size) {
     const length = Math.min(rowCount - start, size);
-    const columns = types.map(() => new Array<unknown>(length));
+    if (length < capacity) {
+      for (const column of columns) column.length = length;
+    }
     let compatible = true;
     for (let row = 0; row < length; row++) {
       for (let column = 0; column < types.length; column++) {
