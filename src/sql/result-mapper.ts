@@ -9,6 +9,7 @@ import {
   type AnyColumn,
   type DriverValueDecoder,
 } from 'drizzle-orm';
+import { isNoop } from 'drizzle-orm/sql/sql';
 import {
   PgCustomColumn,
   PgDate,
@@ -449,6 +450,9 @@ function decodeWith(
   const dimensions = is(decoder, Column)
     ? (decoder as Column & { dimensions?: number }).dimensions
     : undefined;
+  if (isNoop(decoder.mapFromDriverValue)) {
+    return codec ? (value) => codec(value, dimensions) : (value) => value;
+  }
   if (codec) {
     return (value) =>
       decoder.mapFromDriverValue(
@@ -626,27 +630,23 @@ export function compileResultMapper<TResult>(
   nullableObjectPaths?: readonly string[],
   codecOf?: CodecLookup
 ): (row: unknown[]) => TResult {
-  const nullable = new Set(nullableObjectPaths ?? []);
+  // Keep the nullable leaves grouped by output key. Once the row is built
+  // we can check those properties directly, without copying every value
+  // into a temporary array on every joined row.
+  const nullable = new Map<string, string[]>();
+  for (const key of nullableObjectPaths ?? []) nullable.set(key, []);
   const plan = columns.map(({ path, field }) => {
     const decoder = resolveFieldDecoder(field);
     const codec = codecOf && is(decoder, Column) ? codecOf(decoder) : undefined;
-    const nullifies =
-      path.length === 2 &&
-      nullable.has(path[0]!) &&
-      fieldTableName(field) !== undefined;
+    const leaves = path.length === 2 && nullable.get(path[0]!);
+    if (leaves && fieldTableName(field) !== undefined) leaves.push(path[1]!);
     return {
       path: [...path],
       map: compileValueMapper(decoder, codec),
-      nullifies,
     };
   });
   const flat = plan.every(({ path }) => path.length === 1);
-  const nullifyTargets = [...nullable].map((key) => ({
-    key,
-    leaves: plan.flatMap((entry, index) =>
-      entry.nullifies && entry.path[0] === key ? [index] : []
-    ),
-  }));
+  const nullifyTargets = [...nullable].filter(([, keys]) => keys.length > 0);
 
   if (flat && nullifyTargets.length === 0) {
     const len = plan.length;
@@ -672,23 +672,21 @@ export function compileResultMapper<TResult>(
 
   return (row) => {
     const result: ResultRow = {};
-    const values = nullifyTargets.length ? new Array(plan.length) : undefined;
     for (let index = 0; index < plan.length; index += 1) {
       const { path, map } = plan[index]!;
       const value = map(row[index]);
-      if (values) values[index] = value;
-      if (flat) assignOwnProperty(result, path[0]!, value);
-      else assignResultPath(result, path, value);
+      assignResultPath(result, path, value);
     }
-    if (values) {
-      for (const { key, leaves } of nullifyTargets) {
-        if (
-          leaves.length > 0 &&
-          leaves.every((index) => values[index] === null)
-        ) {
-          assignOwnProperty(result, key, null);
+    for (const [key, leaves] of nullifyTargets) {
+      const nested = result[key] as ResultRow;
+      let allNull = true;
+      for (const leaf of leaves) {
+        if (nested[leaf] !== null) {
+          allNull = false;
+          break;
         }
       }
+      if (allNull) assignOwnProperty(result, key, null);
     }
     return result as TResult;
   };

@@ -100,17 +100,13 @@ type SelectPrepareInternals = {
       query: Query,
       mode: 'arrays',
       name: string | boolean,
-      mapper: unknown,
-      queryMetadata: unknown,
-      cacheConfig: unknown
+      mapper: unknown
     ): unknown;
   };
   dialect: DuckDBDialect;
-  cacheConfig: unknown;
   joinsNotNullableMap: Record<string, boolean> | undefined;
   _resolveSelection(): SelectionFieldEntry[];
   getSQL(withCastCodecs?: boolean): SQL;
-  getUsedTables(sql: SQL): string[];
 };
 
 /**
@@ -143,12 +139,7 @@ export class DuckDBAsyncSelectBase extends (PgAsyncSelectBase as unknown as new 
       query,
       'arrays',
       name ?? generateName,
-      this.duckMapper,
-      {
-        type: 'select',
-        tables: () => internals.getUsedTables(sequel),
-      },
-      internals.cacheConfig
+      this.duckMapper
     );
   }
 }
@@ -200,10 +191,7 @@ export function createDuckDBSelectBuilder<
 >(
   config: SelectBuilderConfig<SelectedFields | undefined>
 ): DuckDBSelectBuilder<SelectedFields | undefined, THKT> {
-  return new DuckDBSelectBuilder<SelectedFields | undefined, THKT>({
-    ...config,
-    fields: config.fields ?? undefined,
-  });
+  return new DuckDBSelectBuilder<SelectedFields | undefined, THKT>(config);
 }
 
 export function createDuckDBSelectMethods<

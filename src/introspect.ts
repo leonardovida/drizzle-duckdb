@@ -642,10 +642,6 @@ function emitSchema(
   if (!catalog.length) {
     return '/* No tables matched the introspection filters. */\nexport {};\n';
   }
-  for (const schema of uniqueSchemas(catalog)) {
-    imports.pgCore.add(schemaFactory(schema).importName);
-  }
-
   const sorted = [...catalog].sort(
     (a, b) =>
       a.schema.localeCompare(b.schema) ||
@@ -656,7 +652,14 @@ function emitSchema(
   // Columns and constraints decide the imports, and imported names must be
   // known before table and schema variables are allocated.
   const plans = new Map<string, TablePlan>();
+  const bySchema = new Map<string, TablePlan[]>();
   for (const table of sorted) {
+    let group = bySchema.get(table.schema);
+    if (!group) {
+      group = [];
+      bySchema.set(table.schema, group);
+      imports.pgCore.add(schemaFactory(table.schema).importName);
+    }
     const columnProperties = buildColumnProperties(table.columns);
     const columnLines = table.columns.map(
       (column) =>
@@ -670,12 +673,14 @@ function emitSchema(
     for (const constraint of constraints) {
       imports.pgCore.add(CONSTRAINT_HELPERS[constraint.type]!);
     }
-    plans.set(tableKeyOf(table), {
+    const plan = {
       table,
       columnProperties,
       columnLines,
       constraints,
-    });
+    };
+    plans.set(tableKeyOf(table), plan);
+    group.push(plan);
   }
 
   const importedNames = new Set([
@@ -683,7 +688,10 @@ function emitSchema(
     ...imports.pgCore,
     ...imports.local,
   ]);
-  const schemaIdentifiers = buildSchemaIdentifiers(sorted, importedNames);
+  const schemaIdentifiers = buildSchemaIdentifiers(
+    bySchema.keys(),
+    importedNames
+  );
   const tableIdentifiers = buildTableIdentifiers(
     sorted,
     importedNames,
@@ -704,16 +712,16 @@ function emitSchema(
     );
   }
 
-  for (const schema of uniqueSchemas(sorted)) {
+  for (const [schema, group] of bySchema) {
     const schemaVar = schemaIdentifiers.get(schema)!;
+    const factory = schemaFactory(schema);
     lines.push(
-      `export const ${schemaVar} = ${schemaFactory(schema).call}(${JSON.stringify(schema)}${schemaFactory(schema).extraArgs});`,
+      `export const ${schemaVar} = ${factory.call}(${JSON.stringify(schema)}${factory.extraArgs});`,
       ''
     );
 
-    const tables = sorted.filter((table) => table.schema === schema);
-    for (const table of tables) {
-      const plan = plans.get(tableKeyOf(table))!;
+    for (const plan of group) {
+      const { table } = plan;
       if (isOtherDatabase(table)) {
         lines.push(
           `/* database: ${commentText(JSON.stringify(table.database))} */`
@@ -979,13 +987,13 @@ function memberAccess(object: string, property: string): string {
 }
 
 function buildSchemaIdentifiers(
-  tables: IntrospectedTable[],
+  schemas: Iterable<string>,
   reserved: ReadonlySet<string>
 ): Map<string, string> {
   const identifiers = new Map<string, string>();
   const used = new Set(reserved);
 
-  for (const schema of uniqueSchemas(tables)) {
+  for (const schema of schemas) {
     identifiers.set(
       schema,
       allocateIdentifier(toSchemaIdentifier(schema), used)
@@ -1784,18 +1792,6 @@ function columnName(name: string): string {
 function capitalize(value: string): string {
   if (!value) return value;
   return value[0]!.toUpperCase() + value.slice(1);
-}
-
-function uniqueSchemas(tables: IntrospectedTable[]): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const table of tables) {
-    if (!seen.has(table.schema)) {
-      seen.add(table.schema);
-      result.push(table.schema);
-    }
-  }
-  return result;
 }
 
 function renderImports(imports: ImportBuckets, importBasePath: string): string {
