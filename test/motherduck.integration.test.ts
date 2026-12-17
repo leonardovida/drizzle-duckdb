@@ -1,11 +1,13 @@
-import { DuckDBInstance } from '@duckdb/node-api';
+import { DuckDBInstance, version } from '@duckdb/node-api';
 import type { DuckDBConnection } from '@duckdb/node-api';
 import { sql, type SQL } from 'drizzle-orm';
 import { taxiSampleQuery } from '../example/motherduck-nyc-taxi.ts';
 import { drizzle } from '../src';
 import { introspect } from '../src/introspect';
 import {
+  mdCreateFlightFromGitHub,
   mdCurrentEmail,
+  mdFlightUsage,
   mdGetFlightLogs,
   mdGetFlightRun,
   mdGetFlightVersion,
@@ -16,6 +18,7 @@ import {
   mdListFlightGrantees,
   mdListFlights,
   mdListFlightVersions,
+  mdListGitHubInstallations,
   mdListGuides,
   mdListGuideGrantees,
   mdListGuideVersions,
@@ -24,6 +27,7 @@ import {
   mdListRolesGrantedToRole,
   mdListRolesGrantedToUser,
   mdSessionRoles,
+  mdUpdateFlightFromGitHub,
 } from '../src/motherduck.ts';
 import { mdPromptJev } from '../src/jev.ts';
 import { expect, test } from 'vitest';
@@ -393,9 +397,67 @@ if (skipMotherduck) {
         expect(await describeColumns(mdListDives({ limit: 1 }))).toEqual(
           expect.arrayContaining(['status', 'status_applies_to_version'])
         );
-        expect(
-          await describeColumns(mdGetFlightVersion(sql`uuid()`, 1))
-        ).toContain('metadata');
+        const detail = await describeColumns(
+          mdGetFlightVersion(sql`uuid()`, 1)
+        );
+        expect(detail).toContain('metadata');
+        if (!version().startsWith('v1.')) {
+          expect(flightVersions).toContain('origin');
+          expect(detail).toContain('origin');
+          expect(await describeColumns(mdListGitHubInstallations())).toEqual([
+            'installation_id',
+            'account_login',
+            'status',
+            'repository_selection',
+            'repositories',
+          ]);
+          // DESCRIBE binds the writes without contacting GitHub or changing a Flight.
+          const flightId = '80000000-0000-0000-0000-000000000001';
+          const create = mdCreateFlightFromGitHub({
+            github: 'example/data@main:flights/daily',
+            includeConfig: true,
+            includeSchedule: false,
+            name: 'daily',
+          });
+          const update = mdUpdateFlightFromGitHub({
+            flightId,
+            github: null,
+            name: null,
+          });
+          const summary = await describeColumns(mdListFlights());
+          for (const sync of [create, update]) {
+            expect(await describeColumns(sync)).toEqual([
+              ...summary,
+              'github',
+              'check_run_url',
+            ]);
+          }
+          const origin = await db.execute<{ column_name: string }>(sql`
+            describe select origin.github.repo_full_name, origin.github.path,
+              origin.github.ref, origin.github.commit_sha, origin.github.commit_subject,
+              origin.github.tree_sha from ${mdListFlightVersions(flightId)}
+          `);
+          expect(origin.map((field) => field.column_name)).toEqual([
+            'repo_full_name',
+            'path',
+            'ref',
+            'commit_sha',
+            'commit_subject',
+            'tree_sha',
+          ]);
+          expect(await describeColumns(mdFlightUsage())).toEqual([
+            'run_id',
+            'start_time',
+            'end_time',
+            'user_id',
+            'user_name',
+            'flight_id',
+            'flight_name',
+            'flight_size',
+            'trigger_type',
+            'flight_hours',
+          ]);
+        }
         expect(
           await describeColumns(mdListFlightGrantees(sql`uuid()`))
         ).toEqual(['grantee_name', 'grantee_type', 'privilege']);

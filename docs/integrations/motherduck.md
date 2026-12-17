@@ -65,7 +65,9 @@ Some behavior depends on the client line:
 
 - DuckDB 2.0 aborts a transaction on every failed statement. DuckDB 1.x keeps it open after parser, binder and catalog errors. See [Transactions]({{ '/core/transactions' | relative_url }}).
 - The 2.0 table function overloads in `motherDuckTableFunction()`, such as `parquet_page_index`, the `read_single_*_file` readers and the newer Iceberg metadata functions, need a 2.0.1 client.
-- Use a 2.0.1 client for `TIMESTAMPTZ_NS`. Older clients can report these columns as `UNKNOWN`.
+- Use a 2.0.1 client for `TIMESTAMPTZ_NS`. Older clients can report these columns as `UNKNOWN`. MotherDuck rejects scans that read an unsupported column, even inside a cast or a nested type. Select only supported columns until you upgrade.
+- The [GitHub Flight helpers]({{ '/api/olap-helpers#sync-a-flight-from-github' | relative_url }}), version origins and [per-run usage]({{ '/api/olap-helpers#query-flight-usage' | relative_url }}) require a current MotherDuck extension for DuckDB 2.0.1. Check the loaded implementation with `SELECT md_version()`.
+- A sequence without a recorded value can return `NULL` for `last_value` in `duckdb_sequences()`. Use `bigint | null` for that field in a raw query.
 
 ### Storage and triggers
 

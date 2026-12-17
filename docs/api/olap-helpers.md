@@ -405,7 +405,8 @@ verb-style Flight helper that replaces each one.
 `started_by_id` and `started_by_name`, which are `NULL` for scheduled runs.
 `mdGetFlightLogs()` returns line-oriented logs and accepts `limit`, `offset`,
 and `order: 'asc' | 'desc'` for pagination from either end of the log.
-For optional Flight fields, `undefined` omits the named parameter and `null`
+For optional fields on `mdCreateFlight()` and `mdUpdateFlight()`, `undefined`
+omits the named parameter and `null`
 emits an explicit SQL `NULL`. MotherDuck treats explicit `NULL` values as clear
 or empty values for nullable Flight options such as `requirementsTxt`, `config`,
 and `flightSecretNames`. An empty `config: {}` is sent as a typed empty map and
@@ -425,6 +426,67 @@ Flights you can only run, so pass the Flight ID the owner shared. With run
 access alone, `mdGetFlightRun()` reads the runs you started and reports other
 runs as not found. `mdListFlightRuns()` refuses callers who are neither the
 owner nor an organization admin, and `mdGetFlightLogs()` stays limited to them.
+
+### Sync a Flight from GitHub
+
+Use the current MotherDuck extension for DuckDB 2.0.1. Call
+`mdListGitHubInstallations()` to find repositories the organization's GitHub
+App can read. Each `MotherDuckGitHubInstallationRow` includes a bigint
+`installation_id` and a list of repositories with `repo_full_name` and
+`default_branch`.
+
+The following example creates a Flight and reads its source commit. Replace
+the repository and folder with one you trust. MotherDuck can post a GitHub
+check when it syncs a Flight.
+
+```typescript
+import { sql } from 'drizzle-orm';
+import {
+  mdCreateFlightFromGitHub,
+  mdUpdateFlightFromGitHub,
+  type MotherDuckFlightGitHubSyncRow,
+} from '@duckdbfan/drizzle-duckdb';
+
+const [created] = await db.execute<MotherDuckFlightGitHubSyncRow>(sql`
+  select * from ${mdCreateFlightFromGitHub({
+    github: 'acme/data@main:flights/daily',
+    name: 'daily-load',
+  })}
+`);
+console.log(created.github.commit_sha, created.check_run_url);
+
+// Run this later to pull changes from the same folder.
+const refresh = mdUpdateFlightFromGitHub({ flightId: created.flight_id });
+await db.execute(sql`select * from ${refresh}`);
+```
+
+- `github` takes `owner/repo[@ref][:path]`. The defaults are the repository's default branch and root folder. On update, omitting `github` or passing `null` reuses the most recent GitHub source. Pass a source when updating an inline Flight from GitHub for the first time.
+- Each call syncs the source once. On update, a missing `requirements.txt` or `chart.mmd` clears the corresponding dependencies or chart.
+- Both settings flags default to false. Set `includeConfig: true` to apply configuration, secret names, access token name, runtime limit and instance size from `flight.metadata.json`. **On update, this clears configuration and secret names omitted from the file.** Set `includeSchedule: true` to apply its `schedule_cron`. An empty string clears the schedule.
+- On create, the name defaults to the metadata name or folder name. On update, omitting `name` or passing `null` keeps the current name. An empty name is invalid.
+- Both calls return a Flight summary with `github` and a nullable `check_run_url`. An unchanged sync can keep the same version. Both `mdListFlightVersions()` and `mdGetFlightVersion()` expose `origin.github` with the repository, path, ref, commit SHA, optional commit subject and tree SHA. A version created directly has a null `origin`. Older extensions omit the column.
+
+### Query Flight usage
+
+`mdFlightUsage()` returns the same rows as `md_information_schema.flight_usage`.
+It requires the current MotherDuck extension for DuckDB 2.0.1 and permission
+to read query history. Each `MotherDuckFlightUsageRow` represents one reported
+successful run. Join on `run_id` to look up a run in `mdListFlightRuns(flightId)`.
+Use run history to find failures.
+
+```typescript
+import { mdFlightUsage } from '@duckdbfan/drizzle-duckdb';
+import { sql } from 'drizzle-orm';
+
+const hours = await db.execute(sql`
+  select flight_id, flight_size, trigger_type,
+         count(*) as runs, sum(flight_hours) as hours
+  from ${mdFlightUsage()}
+  where start_time >= now() - interval '7 days'
+  group by flight_id, flight_size, trigger_type
+  order by hours desc
+`);
+```
 
 ### Flight charts and grants
 

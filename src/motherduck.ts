@@ -1,4 +1,5 @@
 import { sql, type SQLWrapper } from 'drizzle-orm';
+import { pgTable, text } from 'drizzle-orm/pg-core';
 import { isSQLWrapper, type SQL } from 'drizzle-orm/sql/sql';
 
 export type MotherDuckAccessTokenRow = {
@@ -143,6 +144,30 @@ export type MotherDuckFlightSummaryRow = {
  */
 export type MotherDuckFlightInstanceType = 'F4' | 'F8' | 'F16' | 'F32';
 
+/** The folder and commit MotherDuck read when syncing a Flight. */
+export type MotherDuckFlightGitHubSource = {
+  repo_full_name: string;
+  path: string;
+  ref: string;
+  commit_sha: string;
+  commit_subject: string | null;
+  tree_sha: string;
+};
+
+export type MotherDuckFlightGitHubSyncRow = MotherDuckFlightSummaryRow & {
+  github: MotherDuckFlightGitHubSource;
+  /** NULL when no check was posted, including when nothing changed. */
+  check_run_url: string | null;
+};
+
+export type MotherDuckGitHubInstallationRow = {
+  installation_id: bigint;
+  account_login: string;
+  status: 'active' | 'suspended' | 'disconnected' | null;
+  repository_selection: 'all' | 'selected' | null;
+  repositories: { repo_full_name: string; default_branch: string | null }[];
+};
+
 type FlightStringMap =
   | { key: string; value: string }[]
   | Record<string, string>
@@ -160,6 +185,8 @@ export type MotherDuckFlightVersionSummaryRow = {
   max_runtime_sec?: number;
   /** Returned by MotherDuck clients from 1.5.5 on. */
   instance_type?: MotherDuckFlightInstanceType | (string & {}) | null;
+  /** Absent on older clients and NULL for versions created directly. */
+  origin?: { github: MotherDuckFlightGitHubSource | null } | null;
 };
 
 export type MotherDuckFlightVersionRow = MotherDuckFlightVersionSummaryRow & {
@@ -197,6 +224,20 @@ export type MotherDuckFlightRunRow = {
   started_by_id?: string | null;
   /** Username of `started_by_id`. NULL once that user no longer exists. */
   started_by_name?: string | null;
+};
+
+/** Usage is reported per successful run. Use run history for failures. */
+export type MotherDuckFlightUsageRow = {
+  run_id: string;
+  start_time: Date | string | null;
+  end_time: Date | string;
+  user_id: string;
+  user_name: string | null;
+  flight_id: string;
+  flight_name: string;
+  flight_size: MotherDuckFlightInstanceType | (string & {});
+  trigger_type: 'manual' | 'scheduled';
+  flight_hours: number;
 };
 
 export type MotherDuckFlightLogLineRow = {
@@ -367,6 +408,29 @@ export interface MotherDuckUpdateFlightOptions {
    * whose only field is `{}` or `{ chart: null }`.
    */
   metadata?: MotherDuckFlightMetadata | SQLWrapper | null;
+}
+
+interface FlightGitHubOptions {
+  /**
+   * Apply flight.metadata.json settings. On update this clears config and
+   * secret names missing from the file. Defaults to false.
+   */
+  includeConfig?: boolean | SQLWrapper | null;
+  /** Apply schedule_cron, including an empty string to clear it. Defaults to false. */
+  includeSchedule?: boolean | SQLWrapper | null;
+  /** NULL uses the folder's default on create and keeps the current name on update. */
+  name?: string | SQLWrapper | null;
+}
+
+export interface MotherDuckCreateFlightFromGitHubOptions extends FlightGitHubOptions {
+  /** owner/repo[@ref][:path]. Omit ref for the default branch or path for the root. */
+  github: string | SQLWrapper;
+}
+
+export interface MotherDuckUpdateFlightFromGitHubOptions extends FlightGitHubOptions {
+  flightId: string | SQLWrapper;
+  /** Omit or pass NULL to reuse the last GitHub source for this Flight. */
+  github?: string | SQLWrapper | null;
 }
 
 export interface MotherDuckRunFlightOptions {
@@ -620,12 +684,21 @@ function motherDuckOptionalMapArg(
   return value === undefined ? undefined : motherDuckMapArg(value);
 }
 
+// Named strings such as Flight names and Python source are always scalar.
+// The column is only a parameter encoder. It keeps the session from treating
+// text such as "{1,2}" as a Postgres array literal.
+const namedText = pgTable('md_parameter', { value: text('value') }).value;
+
 function motherDuckNamedParams(parameters: NamedParameter[]): SQL {
   const chunks: SQL[] = [];
 
   for (const { name, value } of parameters) {
     if (value !== undefined) {
-      chunks.push(sql`${sql.raw(name)} = ${motherDuckArg(value)}`);
+      const arg =
+        typeof value === 'string'
+          ? sql.param(value, namedText)
+          : motherDuckArg(value);
+      chunks.push(sql`${sql.raw(name)} = ${arg}`);
     }
   }
 
@@ -1077,6 +1150,62 @@ export function mdCreateFlight(options: MotherDuckCreateFlightOptions): SQL {
   ]);
 }
 
+/** List the organization's GitHub App installations and visible repositories. */
+export function mdListGitHubInstallations(): SQL {
+  return sql`md_list_github_installations()`;
+}
+
+function flightGitHubParams(
+  options:
+    | MotherDuckCreateFlightFromGitHubOptions
+    | MotherDuckUpdateFlightFromGitHubOptions
+): NamedParameter[] {
+  if (typeof options.name === 'string' && !options.name.trim()) {
+    throw new Error('MotherDuck Flight name must not be empty');
+  }
+  if (typeof options.github === 'string' && !options.github.trim()) {
+    throw new Error('MotherDuck Flight GitHub source must not be empty');
+  }
+  return [
+    { name: 'github', value: options.github },
+    { name: 'include_config', value: options.includeConfig },
+    { name: 'include_schedule', value: options.includeSchedule },
+    { name: 'name', value: options.name },
+  ];
+}
+
+/** Create a Flight from a GitHub folder and return the commit read. */
+export function mdCreateFlightFromGitHub(
+  options: MotherDuckCreateFlightFromGitHubOptions
+): SQL {
+  if (options.github == null) {
+    throw new Error('MotherDuck Flight GitHub source is required');
+  }
+  return motherDuckNamedFunction(
+    'md_create_flight_from_github',
+    flightGitHubParams(options)
+  );
+}
+
+/**
+ * Re-read a GitHub folder once. Missing requirements.txt or chart.mmd clears
+ * the corresponding field. An unchanged Flight can keep its version.
+ */
+export function mdUpdateFlightFromGitHub(
+  options: MotherDuckUpdateFlightFromGitHubOptions
+): SQL {
+  if (
+    options.flightId == null ||
+    (typeof options.flightId === 'string' && !options.flightId.trim())
+  ) {
+    throw new Error('MotherDuck Flight ID is required');
+  }
+  return motherDuckNamedFunction('md_update_flight_from_github', [
+    { name: 'flight_id', value: options.flightId },
+    ...flightGitHubParams(options),
+  ]);
+}
+
 export function mdGetFlight(flightId: string | SQLWrapper): SQL {
   return motherDuckNamedFunction(
     'md_get_flight',
@@ -1135,6 +1264,11 @@ export function mdCancelFlightRun(
     'md_cancel_flight_run',
     motherDuckIdRunParams('flight_id', flightId, runNumber)
   );
+}
+
+/** Per-run Flight usage. Requires access to MotherDuck query history. */
+export function mdFlightUsage(): SQL {
+  return sql`md_flight_usage()`;
 }
 
 export function mdListFlightRuns(
