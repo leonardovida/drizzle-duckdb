@@ -316,6 +316,7 @@ The package ships composable SQL helpers for analytical work:
 - OLAP helpers such as `sumN`, `percentileCont`, window helpers and the `olap()` grouped measures builder.
 - Lance vector, full-text and hybrid search.
 - MotherDuck table functions for Dives, Flights, Guides, file listings and access tokens, plus session identity scalars such as `mdCurrentEmail()` and `mdIsRoleInSession()`. Use `mdListGuides()` to find Guides by topic or reference and `mdListGuideGrantees(id)` to check read access.
+- With a current MotherDuck extension for DuckDB 2.0.1, [sync a Flight from GitHub](https://leonardovida.github.io/drizzle-duckdb/api/olap-helpers#sync-a-flight-from-github) with `mdCreateFlightFromGitHub()` or `mdUpdateFlightFromGitHub()`. Read the commit from `origin.github` on a Flight version and query hours per run with `mdFlightUsage()`.
 - Typed MotherDuck AI builders: `mdPromptJev()` classifies text or images and `mdPrompt()` generates text or structured output.
 - `duckLakeMergeAdjacentFiles()` for DuckLake compaction.
 - Batch and Arrow reads through `db.executeBatches()`, `db.executeBatchesRaw()` and `db.executeArrow()`.
