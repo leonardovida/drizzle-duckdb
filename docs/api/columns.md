@@ -323,13 +323,13 @@ const events = pgTable('events', {
 
 **Options for `duckDbTimestamp`:**
 
-| Option         | Values                                                                              | Default             | Description                      |
-| -------------- | ----------------------------------------------------------------------------------- | ------------------- | -------------------------------- |
-| `withTimezone` | `boolean`                                                                           | `false`             | Use `TIMESTAMPTZ`                |
-| `mode`         | `'date'`, `'string'`                                                                | `'date'`            | Return `Date` objects or strings |
-| `precision`    | `number`                                                                            | none                | Emit `TIMESTAMP(p)`              |
-| `duckDbType`   | `'TIMESTAMP'`, `'TIMESTAMPTZ'`, `'TIMESTAMP_S'`, `'TIMESTAMP_MS'`, `'TIMESTAMP_NS'` | from `withTimezone` | Pick a DuckDB storage variant    |
-| `bindMode`     | `'auto'`, `'bind'`, `'literal'`                                                     | `'auto'`            | How values are sent. See below   |
+| Option         | Values                                                                                                  | Default             | Description                      |
+| -------------- | ------------------------------------------------------------------------------------------------------- | ------------------- | -------------------------------- |
+| `withTimezone` | `boolean`                                                                                               | `false`             | Use `TIMESTAMPTZ`                |
+| `mode`         | `'date'`, `'string'`                                                                                    | `'date'`            | Return `Date` objects or strings |
+| `precision`    | `number`                                                                                                | none                | Emit `TIMESTAMP(p)`              |
+| `duckDbType`   | `'TIMESTAMP'`, `'TIMESTAMPTZ'`, `'TIMESTAMP_S'`, `'TIMESTAMP_MS'`, `'TIMESTAMP_NS'`, `'TIMESTAMPTZ_NS'` | from `withTimezone` | Pick a DuckDB storage variant    |
+| `bindMode`     | `'auto'`, `'bind'`, `'literal'`                                                                         | `'auto'`            | How values are sent. See below   |
 
 `bindMode` controls how inserted values reach DuckDB:
 
@@ -337,7 +337,7 @@ const events = pgTable('events', {
 - `'bind'`: always bind a native timestamp parameter.
 - `'literal'`: always inline a SQL literal such as `TIMESTAMP '2024-01-15 10:30:00.000+00'`.
 
-`TIMESTAMP_S`, `TIMESTAMP_MS` and `TIMESTAMP_NS` columns always use literals.
+`TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` columns always use literals. On DuckDB 2.0, use `duckDbTimestamp('at', { duckDbType: 'TIMESTAMPTZ_NS', mode: 'string' })` and pass a string to preserve all nine fractional digits.
 
 Both paths read input strings the same way, whatever the session `TimeZone`:
 

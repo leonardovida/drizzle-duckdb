@@ -3,7 +3,30 @@ export * from './session.ts';
 export * from './columns.ts';
 export * from './migrator.ts';
 export * from './introspect.ts';
-export * from './client.ts';
+export {
+  isPool,
+  prepareParams,
+  closeClientConnection,
+  closeDuckDbInstance,
+  executeOnClient,
+  executeArraysOnClient,
+  executeInBatches,
+  executeInBatchesRaw,
+  executeArrowOnClient,
+  appendRowsOnClient,
+  APPEND_DEFAULT,
+  type DuckDBExecutionClient,
+  type DuckDBClientLike,
+  type RowData,
+  type DuckDBConnectionPool,
+  type ExecuteClientOptions,
+  type DateParamType,
+  type ExecuteArraysResult,
+  type PrepareParamsOptions,
+  type ExecuteInBatchesOptions,
+  type ExecuteBatchesRawChunk,
+  type AppendTarget,
+} from './client.ts';
 export * from './pool.ts';
 export { getPreparedStatementCacheStats } from './prepared-statement-cache.ts';
 export * from './olap.ts';

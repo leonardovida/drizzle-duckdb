@@ -11,9 +11,13 @@ const manifest = JSON.parse(await readFile('package.json', 'utf8')) as {
   peerDependencies: Record<string, string>;
 };
 const range = manifest.peerDependencies[name]!;
-// The plain X.Y.Z comparator bounds the supported lines, for example
-// `>=1.4.4 <1.6.0`.
-const supported = range.split('||')[0]!.trim();
+// The plain X.Y.Z clauses bound the supported lines, for example
+// `>=1.4.4 <1.6.0 || >=2.0.1 <2.1.0`. The -r.N clauses carry a prerelease tag.
+const supported = range
+  .split('||')
+  .map((clause) => clause.trim())
+  .filter((clause) => !clause.includes('-'))
+  .join(' || ');
 
 const response = await fetch(`https://registry.npmjs.org/${name}`, {
   headers: { accept: 'application/vnd.npm.install-v1+json' },

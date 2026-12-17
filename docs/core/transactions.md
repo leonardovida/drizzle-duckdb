@@ -138,7 +138,7 @@ try {
 }
 ```
 
-Parser errors and catalog errors, such as a typo in SQL or a missing table, do not abort a DuckDB transaction. The transaction can continue after you catch them.
+On DuckDB 1.x, parser errors and catalog errors, such as a typo in SQL or a missing table, do not abort the transaction, and it can continue after you catch them. DuckDB 2.0 aborts the transaction on every failed statement, including those.
 
 If `COMMIT` itself fails, `db.transaction()` rejects with the commit error.
 
@@ -156,7 +156,7 @@ If `COMMIT` itself fails, `db.transaction()` rejects with the commit error.
 
 > **DuckDB Limitation**
 >
-> DuckDB 1.4.x and 1.5.x do **not** support `SAVEPOINT`. The first nested `tx.transaction()` call tries a savepoint once per dialect instance. DuckDB rejects it with a parser error, which does not abort the outer transaction. From then on, nested calls run inside the outer transaction.
+> DuckDB 1.x and 2.0 do **not** support `SAVEPOINT`. On a DuckDB connection, nested `tx.transaction()` calls run inside the outer transaction and the driver sends no `SAVEPOINT`. A pg_duckdb client speaks Postgres, so its first nested call tries a savepoint once per dialect instance and falls back after a syntax error.
 
 ### What Happens with Nested Transactions
 

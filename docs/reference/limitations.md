@@ -19,7 +19,7 @@ This page documents known differences between Drizzle DuckDB and Drizzle's stand
 | Subqueries                           | Full    | Fields are qualified by the subquery alias                                                                                                         |
 | CTEs (WITH clauses)                  | Full    | Fields are qualified by the CTE name                                                                                                               |
 | Aggregations                         | Full    |                                                                                                                                                    |
-| Transactions                         | Partial | No savepoints in current 1.4.x/1.5.x builds (driver probes once, then falls back). Transaction config is ignored                                   |
+| Transactions                         | Partial | DuckDB 1.x and 2.0 have no savepoints. Transaction config is ignored                                                                               |
 | Concurrent queries                   | Partial | One query per connection. Use pooling for parallelism                                                                                              |
 | Prepared statements                  | Partial | Prepared on every run. No statement cache and no named statements                                                                                  |
 | JSON/JSONB columns                   | None    | Use `duckDbJson()` instead                                                                                                                         |
@@ -31,7 +31,7 @@ This page documents known differences between Drizzle DuckDB and Drizzle's stand
 
 ### No Savepoint Support
 
-DuckDB 1.4.x and 1.5.x currently reject `SAVEPOINT`, which means nested transactions behave differently. The driver attempts a savepoint once per dialect instance. After a syntax error, it marks savepoints unsupported and reuses the outer transaction for nested calls.
+DuckDB 1.x and 2.0 have no `SAVEPOINT`. The driver reuses the outer transaction for nested calls. It only probes for savepoints on pg_duckdb clients.
 
 ```typescript
 // In Postgres: inner rollback only affects inner transaction
@@ -50,7 +50,7 @@ await db.transaction(async (tx) => {
 
 **Workaround:** Structure your code to avoid nested transactions, or handle rollback logic at the outer level. When a nested call fails, the driver marks the outer transaction for rollback.
 
-DuckDB also aborts the whole transaction when any statement fails. Catching the error does not keep earlier writes. Validate before writing, or run the risky write in its own `db.transaction()`. If a failed statement was caught inside the callback, `db.transaction()` rejects with `DuckDB aborted the transaction because a statement inside it failed. No changes were committed. ...` and the statement error as `cause`. Parser and catalog errors do not abort the transaction.
+DuckDB also aborts the whole transaction when any statement fails. Catching the error does not keep earlier writes. Validate before writing, or run the risky write in its own `db.transaction()`. If a failed statement was caught inside the callback, `db.transaction()` rejects with `DuckDB aborted the transaction because a statement inside it failed. No changes were committed. ...` and the statement error as `cause`. DuckDB 1.x makes an exception for parser, binder and catalog errors. DuckDB 2.0 aborts on every failed statement.
 
 ### Transaction Config Is Ignored (Deprecated)
 
@@ -149,7 +149,7 @@ While an `executeBatches()` loop is open, its connection cannot run other querie
 
 ### Result Value Types
 
-Each result column is converted on its own. `TIMESTAMP_NS`, `TIME WITH TIME ZONE` and `TIME_NS` columns come back as DuckDB's text, which keeps precision a JavaScript value would lose. Other columns keep their JavaScript values, whatever else the query selects: `BLOB` is a `Buffer`, `BIGINT`, `HUGEINT` and `UBIGINT` are `bigint`, and `DATE` is a `Date`.
+Each result column is converted on its own. `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `TIME WITH TIME ZONE` and `TIME_NS` columns come back as DuckDB's text, which keeps precision a JavaScript value would lose. Other columns keep their JavaScript values, whatever else the query selects: `BLOB` is a `Buffer`, `BIGINT`, `HUGEINT` and `UBIGINT` are `bigint`, and `DATE` is a `Date`.
 
 Raw `db.execute()` results use `@duckdb/node-api` values directly. `COUNT(*)` and `SUM` of an integer column return a `bigint`, `TIME` returns microseconds as a `bigint`, and `INTERVAL` returns `{ months, days, micros }`. Columns selected through the query builder or relational queries use their column's decoder, for example `duckDbInterval()` and `interval()` from `drizzle-orm/pg-core` return interval text such as `'1 day 02:00:00'`.
 

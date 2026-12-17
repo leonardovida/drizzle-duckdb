@@ -60,6 +60,28 @@ try {
   );
   await writeFile(path.join(directory, 'consumer.ts'), consumer);
   execFileSync('node', ['consumer.mjs'], { cwd: directory, stdio: 'inherit' });
+  // Exercise the examples exactly as a user or coding agent finds them,
+  // including subpath resolution and dependencies from the installed tarball.
+  const packageDir = path.join(
+    directory,
+    'node_modules/@duckdbfan/drizzle-duckdb'
+  );
+  const context = execFileSync(
+    'node',
+    ['-p', "require.resolve('@duckdbfan/drizzle-duckdb/llms.txt')"],
+    { cwd: directory, encoding: 'utf8' }
+  ).trim();
+  const examples = [context, path.join(packageDir, 'README.md')];
+  for (const [index, file] of examples.entries()) {
+    const text = await readFile(file, 'utf8');
+    const snippet = /^## Quick Start\s+```typescript\n([\s\S]*?)\n```/im.exec(
+      text
+    )?.[1];
+    if (!snippet) throw new Error(`Missing quick start in ${file}`);
+    const name = `quick-start-${index}.ts`;
+    await writeFile(path.join(directory, name), snippet);
+    execFileSync('bun', [name], { cwd: directory, stdio: 'inherit' });
+  }
   // Run the compiler under Bun. The TypeScript 7 launcher does not start on
   // the minimum Node runtime, where this script checks the packed consumer.
   execFileSync(
@@ -76,6 +98,8 @@ try {
       '--moduleResolution',
       'bundler',
       'consumer.ts',
+      'quick-start-0.ts',
+      'quick-start-1.ts',
     ],
     { cwd: directory, stdio: 'inherit' }
   );

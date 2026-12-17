@@ -76,8 +76,8 @@ bun run scripts/introspect.ts
     "db:introspect": "bun run scripts/introspect.ts"
   },
   "dependencies": {
-    "@duckdb/node-api": "1.5.6-r.2",
-    "@duckdbfan/drizzle-duckdb": "^1.7.0",
+    "@duckdb/node-api": "2.0.1-r.1",
+    "@duckdbfan/drizzle-duckdb": "^2.7.0",
     "drizzle-orm": "^0.45.4"
   },
   "devDependencies": {
@@ -87,7 +87,7 @@ bun run scripts/introspect.ts
 }
 ```
 
-`bun add` writes the current versions for you. Keep `drizzle-orm` at 0.40.1 or newer and below 0.46.0, and `@duckdb/node-api` at 1.4.4 or newer and below 1.6.0. See [Installation]({{ '/getting-started/installation' | relative_url }}#peer-dependencies).
+`bun add` writes the current versions for you. Keep `drizzle-orm` at 0.40.1 or newer and below 0.46.0, and `@duckdb/node-api` on a supported 1.4, 1.5 or 2.0.1 release. See [Installation]({{ '/getting-started/installation' | relative_url }}#peer-dependencies).
 
 ### tsconfig.json
 

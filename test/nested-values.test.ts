@@ -1,4 +1,4 @@
-import { DuckDBInstance } from '@duckdb/node-api';
+import { DuckDBInstance, version as duckDbVersion } from '@duckdb/node-api';
 import { eq, sql } from 'drizzle-orm';
 import { integer, pgTable } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
@@ -166,7 +166,10 @@ describe('list, array and map values that cannot be bound as parameters', () => 
     expect(detail[0]).toEqual({
       a: 1,
       ts: instantMicros,
-      b: "[\\x01\\x02, '']",
+      // DuckDB 2.0 quotes the blob text inside a VARCHAR cast of a list.
+      b: duckDbVersion().startsWith('v1.')
+        ? "[\\x01\\x02, '']"
+        : "['\\\\x01\\\\x02', '']",
     });
   });
 

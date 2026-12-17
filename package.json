@@ -2,7 +2,7 @@
   "name": "@duckdbfan/drizzle-duckdb",
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "description": "A drizzle ORM client for use with DuckDB. Based on drizzle's Postgres client.",
   "type": "module",
   "scripts": {
@@ -22,11 +22,11 @@
     "duckdb-introspect": "dist/duckdb-introspect.mjs"
   },
   "peerDependencies": {
-    "@duckdb/node-api": ">=1.4.4 <1.6.0 || >=1.4.4-r.1 <1.4.5 || >=1.4.5-r.1 <1.4.6 || >=1.5.0-r.1 <1.5.1 || >=1.5.1-r.1 <1.5.2 || >=1.5.2-r.1 <1.5.3 || >=1.5.3-r.1 <1.5.4 || >=1.5.4-r.1 <1.5.5 || >=1.5.5-r.1 <1.5.6 || >=1.5.6-r.1 <1.5.7",
+    "@duckdb/node-api": ">=1.4.4 <1.6.0 || >=2.0.1 <2.1.0 || >=1.4.4-r.1 <1.4.5 || >=1.4.5-r.1 <1.4.6 || >=1.5.0-r.1 <1.5.1 || >=1.5.1-r.1 <1.5.2 || >=1.5.2-r.1 <1.5.3 || >=1.5.3-r.1 <1.5.4 || >=1.5.4-r.1 <1.5.5 || >=1.5.5-r.1 <1.5.6 || >=1.5.6-r.1 <1.5.7 || >=2.0.1-r.1 <2.0.2",
     "drizzle-orm": ">=0.40.1 <0.46.0"
   },
   "devDependencies": {
-    "@duckdb/node-api": "1.5.6-r.2",
+    "@duckdb/node-api": "2.0.1-r.1",
     "@types/bun": "1.4.0",
     "@types/node": "26.4.1",
     "@types/semver": "7.8.0",
@@ -54,6 +54,7 @@
       "import": "./dist/helpers.mjs",
       "default": "./dist/helpers.mjs"
     },
+    "./llms.txt": "./docs/llms.txt",
     "./package.json": "./package.json"
   },
   "sideEffects": false,
@@ -84,6 +85,7 @@
   },
   "homepage": "https://github.com/leonardovida/drizzle-duckdb#readme",
   "files": [
+    "docs/llms.txt",
     "dist/*.mjs",
     "dist/**/*.d.ts"
   ],

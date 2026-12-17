@@ -168,8 +168,8 @@ function isPgDuckClient(client: DuckDBExecutionClient): client is PgDuckClient {
   return typeof (client as PgDuckClient).query === 'function';
 }
 
-function isNodeApiConnection(
-  client: DuckDBExecutionClient
+export function isNodeApiConnection(
+  client: DuckDBClientLike
 ): client is DuckDBConnection {
   return typeof (client as DuckDBConnection).run === 'function';
 }
@@ -614,8 +614,10 @@ function isUnsupportedNodeApiTypeError(error: unknown): boolean {
   );
 }
 
-const JSON_RESULT_TYPE_IDS = new Set([22, 30, 39]);
-const UNSUPPORTED_JS_RESULT_TYPE_IDS = new Set([0, 40, 41]);
+// DuckDB 1.x does not include TIMESTAMP_TZ_NS in its enum.
+const TIMESTAMP_TZ_NS = 42 as DuckDBTypeId;
+const JSON_RESULT_TYPE_IDS = new Set([22, 30, 39, TIMESTAMP_TZ_NS]);
+const UNSUPPORTED_JS_RESULT_TYPE_IDS = new Set([0, 40, 41, TIMESTAMP_TZ_NS]);
 
 function prefersJsonMaterialization(result: ResultTypeMetadataLike): boolean {
   if (
@@ -743,7 +745,8 @@ const JSValueConverter: DuckDBValueConverter<JS> = (value, type, converter) => {
       return dateFromTimestampUnits(value.micros, 1000n, 'TIMESTAMP');
     }
     if (
-      type.typeId === DuckDBTypeId.TIMESTAMP_NS &&
+      (type.typeId === DuckDBTypeId.TIMESTAMP_NS ||
+        type.typeId === TIMESTAMP_TZ_NS) &&
       'nanos' in value &&
       typeof value.nanos === 'bigint'
     ) {
@@ -763,6 +766,7 @@ const FLOORED_TIMESTAMP_TYPE_IDS = new Set<DuckDBTypeId>([
   DuckDBTypeId.TIMESTAMP,
   DuckDBTypeId.TIMESTAMP_TZ,
   DuckDBTypeId.TIMESTAMP_NS,
+  TIMESTAMP_TZ_NS,
   // Not floored, but its infinite values need the same converter.
   DuckDBTypeId.DATE,
 ]);
@@ -818,7 +822,7 @@ function jsConverterFor(chunks: DataChunkLike[]): DuckDBValueConverter<JS> {
 }
 
 /**
- * TIMESTAMP_NS, TIME_TZ and TIME_NS columns read as DuckDB strings, which keep
+ * Nanosecond timestamps, TIME_TZ and TIME_NS read as DuckDB strings, which keep
  * the precision a JS value would lose. Every other column keeps its JS value,
  * so a column's shape does not depend on what else is selected. Nested values
  * use the JS converter, as they do in a result without such columns.
@@ -978,6 +982,7 @@ type StreamResultLike = ResultTypeMetadataLike &
     yieldRowsJson?: () => AsyncIterable<unknown[][]>;
     close?: () => Promise<void> | void;
     cancel?: () => Promise<void> | void;
+    closeSync?: () => void;
   };
 
 async function* yieldChunkRows(
@@ -1022,6 +1027,12 @@ async function* yieldChunkRows(
 
 async function closeStreamResult(result: StreamResultLike): Promise<void> {
   try {
+    // node-api 2.0 results close with closeSync(). On DuckDB 2.0 a streaming
+    // result that was not read to the end blocks its connection until then.
+    if (typeof result.closeSync === 'function') {
+      result.closeSync();
+      return;
+    }
     if (typeof result.close === 'function') {
       await result.close();
       return;
