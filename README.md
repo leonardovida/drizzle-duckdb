@@ -18,7 +18,14 @@
 
 **Using a coding agent?** Give it the [API guide and runnable example](https://leonardovida.github.io/drizzle-duckdb/llms.txt). To use the version installed in your project, run `node -p "require.resolve('@duckdbfan/drizzle-duckdb/llms.txt')"`. The file ships at `node_modules/@duckdbfan/drizzle-duckdb/docs/llms.txt`.
 
-> **Use v3 with Drizzle ORM 1.x.** Install `@next` for the release candidate documented here. For Drizzle ORM 0.40.1 through 0.45, use v2.6 (`latest`) and the [2.x documentation](https://github.com/leonardovida/drizzle-duckdb/tree/2.x). See [Upgrading to v3](https://leonardovida.github.io/drizzle-duckdb/reference/upgrading-to-v3).
+**Both release lines are public on npm.** Choose the one that matches your Drizzle ORM version.
+
+| Drizzle ORM | Drizzle DuckDB | Install |
+| --- | --- | --- |
+| Stable 0.40.1 through 0.45 | [v2, `latest`](https://github.com/leonardovida/drizzle-duckdb/tree/2.x) | `bun add @duckdbfan/drizzle-duckdb drizzle-orm @duckdb/node-api` |
+| 1.0 release candidate | [v3, `next`](https://leonardovida.github.io/drizzle-duckdb/reference/upgrading-to-v3) | `bun add @duckdbfan/drizzle-duckdb@next drizzle-orm@rc @duckdb/node-api` |
+
+This README covers v3. A plain install selects v2. See [Upgrading to v3](https://leonardovida.github.io/drizzle-duckdb/reference/upgrading-to-v3) before changing major versions.
 
 Every docs page has a **Markdown (raw)** button with LLM-friendly source.
 

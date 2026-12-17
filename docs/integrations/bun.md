@@ -77,11 +77,11 @@ bun run scripts/introspect.ts
   "dependencies": {
     "@duckdb/node-api": "2.0.1-r.1",
     "@duckdbfan/drizzle-duckdb": "^3.0.0",
-    "drizzle-orm": "1.0.0-rc.5"
+    "drizzle-orm": "1.0.0-rc.6"
   },
   "devDependencies": {
     "@types/bun": "^1.4.2",
-    "drizzle-kit": "1.0.0-rc.5"
+    "drizzle-kit": "1.0.0-rc.6"
   }
 }
 ```

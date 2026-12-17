@@ -118,7 +118,7 @@ export class DuckDBAsyncSelectBase extends (PgAsyncSelectBase as unknown as new 
   config: SelectBaseConfig
 ) => object) {
   static readonly [entityKind]: string = 'DuckDBAsyncSelectQueryBuilder';
-  private duckMapper: unknown;
+  private duckMapper?: { fields: SelectionFieldEntry[]; mapper: unknown };
 
   constructor(config: SelectBaseConfig) {
     super(aliasSelectFields(config));
@@ -131,15 +131,20 @@ export class DuckDBAsyncSelectBase extends (PgAsyncSelectBase as unknown as new 
     const fields = internals._resolveSelection();
     const sequel = internals.getSQL(true);
     const query = internals.dialect.sqlToQuery(sequel);
-    this.duckMapper ??= internals.dialect.mapperGenerators.rows(
-      fields as Parameters<DuckDBDialect['mapperGenerators']['rows']>[0],
-      resolveNullableObjectPaths(fields, internals.joinsNotNullableMap)
-    );
+    // Drizzle replaces the resolved selection when a join changes the row
+    // shape or nullability. A query prepared earlier keeps its own mapper.
+    if (this.duckMapper?.fields !== fields) {
+      const mapper = internals.dialect.mapperGenerators.rows(
+        fields as Parameters<DuckDBDialect['mapperGenerators']['rows']>[0],
+        resolveNullableObjectPaths(fields, internals.joinsNotNullableMap)
+      );
+      this.duckMapper = { fields, mapper };
+    }
     return internals.session.prepareQuery(
       query,
       'arrays',
       name ?? generateName,
-      this.duckMapper
+      this.duckMapper.mapper
     );
   }
 }

@@ -1,6 +1,6 @@
 # Drizzle DuckDB
 
-> TypeScript driver for Drizzle ORM with DuckDB, MotherDuck and DuckLake. This guide covers version 3 (`next`). For Drizzle 0.x, use version 2 (`latest`) and the [2.x documentation](https://github.com/leonardovida/drizzle-duckdb/tree/2.x).
+> TypeScript driver for Drizzle ORM with DuckDB, MotherDuck and DuckLake. Both lines are public on npm. This guide covers the v3 release candidate (`next`) for Drizzle ORM 1.0 (`rc`). For stable Drizzle ORM 0.x, use version 2 (`latest`) and the [2.x documentation](https://github.com/leonardovida/drizzle-duckdb/tree/2.x).
 
 ## Start here
 

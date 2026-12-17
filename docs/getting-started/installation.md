@@ -9,7 +9,13 @@ nav_order: 1
 
 Install Drizzle DuckDB and its peer dependencies, `drizzle-orm` and `@duckdb/node-api`.
 
-Version 3 is a release candidate published under the `next` tag. It requires drizzle-orm 1.0, which is also a release candidate. A plain install without `@next` selects version 2.6, which works with drizzle-orm 0.40.1 to 0.45 and is documented on the [`2.x` branch](https://github.com/leonardovida/drizzle-duckdb/tree/2.x).
+For stable Drizzle ORM 0.40.1 through 0.45, use the [v2 documentation](https://github.com/leonardovida/drizzle-duckdb/tree/2.x) and the default npm release (`latest`).
+
+```bash
+npm install @duckdbfan/drizzle-duckdb drizzle-orm @duckdb/node-api
+```
+
+For the public v3 release candidate, install the adapter with `@next` and Drizzle ORM 1.0 with `@rc` as shown below. The two packages have separate version numbers and npm tags.
 
 ## Package Installation
 
