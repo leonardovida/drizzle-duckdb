@@ -74,8 +74,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Lowest release of each DuckDB minor line in the peer range.
-        node-api: ['1.4.4-r.1', '1.5.0-r.1']
+        # Lowest release of each DuckDB minor line in the peer range, and the
+        # last 1.x build, since the dev dependency is on the 2.0 line.
+        node-api: ['1.4.4-r.1', '1.5.0-r.1', '1.5.6-r.2']
         drizzle: ['']
         include:
           # Both peer floors together, which neither floor job covers alone.

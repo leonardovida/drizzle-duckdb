@@ -55,6 +55,7 @@ const SIMPLE_TYPE_NAMES = new Set([
   'STRING',
   'UUID',
   'JSON',
+  'TIMESTAMPTZ_NS',
   'INET',
   'INTERVAL',
   'BLOB',
@@ -1564,6 +1565,7 @@ function mapDuckDbType(
   }
 
   if (
+    upper === 'TIMESTAMPTZ_NS' ||
     upper === 'TIMESTAMP_NS' ||
     upper === 'TIMESTAMP_MS' ||
     upper === 'TIMESTAMP_S'
@@ -1572,7 +1574,7 @@ function mapDuckDbType(
     return {
       builder: `duckDbTimestamp(${columnName(
         column.name
-      )}, { duckDbType: ${JSON.stringify(upper)} })`,
+      )}, { duckDbType: ${JSON.stringify(upper)}${upper === 'TIMESTAMPTZ_NS' ? ', mode: "string"' : ''} })`,
       defaultLiterals: STRING_DEFAULTS,
     };
   }

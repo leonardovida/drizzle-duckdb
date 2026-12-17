@@ -12,7 +12,7 @@ DuckDB dialect for Drizzle ORM with full TypeScript inference, DuckDB-native typ
 
 {: .warning }
 
-> Install `@duckdbfan/drizzle-duckdb`.
+> **Stable release for Drizzle ORM 0.x.** Install `@duckdbfan/drizzle-duckdb` from npm (`latest`). For Drizzle ORM 1.0 release candidates, use the [public v3 preview](https://leonardovida.github.io/drizzle-duckdb/reference/upgrading-to-v3) with `@duckdbfan/drizzle-duckdb@next` and `drizzle-orm@rc`.
 
 [Get Started]({{ '/getting-started/' | relative_url }}){: .btn .btn-primary .fs-5 .mb-4 .mb-md-0 .mr-2 }
 [View on GitHub](https://github.com/leonardovida/drizzle-duckdb){: .btn .fs-5 .mb-4 .mb-md-0 .mr-2 }

@@ -63,6 +63,7 @@ type DateColType =
   | 'TIMESTAMP'
   | 'DATETIME'
   | 'TIMESTAMPTZ'
+  | 'TIMESTAMPTZ_NS'
   | 'TIMESTAMP_MS'
   | 'TIMESTAMP_NS'
   | 'TIMESTAMP_S';
@@ -645,7 +646,8 @@ type DuckDbTimestampType =
   | 'TIMESTAMPTZ'
   | 'TIMESTAMP_S'
   | 'TIMESTAMP_MS'
-  | 'TIMESTAMP_NS';
+  | 'TIMESTAMP_NS'
+  | 'TIMESTAMPTZ_NS';
 
 type DuckDbTimeType = 'TIME' | 'TIMETZ' | 'TIME_NS';
 
@@ -674,7 +676,11 @@ function isTimestampWithTimezone(
   duckDbType: DuckDbTimestampType,
   options: TimestampOptions
 ): boolean {
-  return duckDbType === 'TIMESTAMPTZ' || options.withTimezone === true;
+  return (
+    duckDbType === 'TIMESTAMPTZ' ||
+    duckDbType === 'TIMESTAMPTZ_NS' ||
+    options.withTimezone === true
+  );
 }
 
 function resolveTimeType(options: TimeOptions): DuckDbTimeType {

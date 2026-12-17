@@ -57,6 +57,26 @@ covered. To extend the range, add the clause in `package.json` and in
 
 ## Releases
 
+### Public release lines
+
+Publish stable Drizzle ORM 0.x updates from `2.x` as ordinary v2 releases on
+npm `latest`. Publish Drizzle ORM 1.0 release candidate updates from `main`
+as v3 prereleases on npm `next`. Both packages are public. Keep each release
+PR on its own base branch and link both install commands in the release notes.
+Compare changes against the previous tag on the same line.
+
+For a new upstream version, compare npm's stable 0.x versions and numbered
+1.0 release candidates with the development pins and published adapter tags.
+Exclude snapshots. Check open PRs, merged work and publish runs before starting
+or resuming a release. If an upstream version is already covered, skip it.
+If registry or CI state is unclear, resolve it before publishing. Retain the
+minimum supported peers, test the new peer and port shared fixes to both lines
+where applicable. Review each diff, fix findings, merge after CI passes and
+tag only the reviewed merge. Verify both npm tags, install the new package
+and check that the GitHub prerelease flag matches its line.
+
+### Publish a version
+
 1. Bump `version` in `package.json`.
 2. Run `bun run typecheck`, `bun run test`, `bun run build` and `bun run check:package`.
 3. Commit with a message like `Release v1.3.2` and merge the release PR.

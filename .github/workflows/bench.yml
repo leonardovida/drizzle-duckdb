@@ -18,6 +18,13 @@ concurrency:
 jobs:
   perf:
     runs-on: ubuntu-latest
+    # Measure each revision on the same engine, including across dev dependency bumps.
+    strategy:
+      fail-fast: false
+      matrix:
+        node-api: ['1.5.6-r.2', '2.0.1-r.1']
+    env:
+      NODE_API_VERSION: ${{ matrix.node-api }}
 
     steps:
       - name: Checkout
@@ -29,7 +36,10 @@ jobs:
           bun-version: '1.4.4'
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: |
+          bun install --frozen-lockfile
+          bun add --dev --no-save "@duckdb/node-api@${NODE_API_VERSION}"
+          test "$(node -p "require('@duckdb/node-api/package.json').version")" = "$NODE_API_VERSION"
 
       - name: Restore benchmark history
         id: bench-restore
@@ -55,7 +65,7 @@ jobs:
       - name: Upload raw perf artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: perf-results
+          name: perf-results-${{ matrix.node-api }}
           path: |
             action-bench.json
             action-bench.json.meta.json
@@ -112,6 +122,8 @@ jobs:
         working-directory: benchmark-base
         run: |
           bun install --frozen-lockfile
+          bun add --dev --no-save "@duckdb/node-api@${NODE_API_VERSION}"
+          test "$(node -p "require('@duckdb/node-api/package.json').version")" = "$NODE_API_VERSION"
           bun run perf:run -- --gha-output ../base-bench.json
           bun run perf:run -- --gha-output ../base-bench-2.json
 
@@ -131,10 +143,12 @@ jobs:
         if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@v7
         with:
-          name: perf-base-results
+          name: perf-base-results-${{ matrix.node-api }}
           path: |
             base-bench.json
             base-bench.json.meta.json
             base-bench-2.json
+            base-bench-2.json.meta.json
             action-bench-2.json
+            action-bench-2.json.meta.json
             benchmark-base/perf-results/*.json

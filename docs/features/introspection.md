@@ -294,15 +294,16 @@ DuckDB stores `TEXT` and `STRING` columns as `VARCHAR` and does not keep a `VARC
 
 ### Date/Time Types
 
-| DuckDB Type                                   | Drizzle Builder                           | With `--use-pg-time`                |
-| --------------------------------------------- | ----------------------------------------- | ----------------------------------- |
-| `TIMESTAMP`                                   | `duckDbTimestamp()`                       | `timestamp()`                       |
-| `TIMESTAMP WITH TIME ZONE`                    | `duckDbTimestamp({ withTimezone: true })` | `timestamp({ withTimezone: true })` |
-| `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `duckDbTimestamp({ duckDbType: '...' })`  | same                                |
-| `DATE`                                        | `duckDbDate()`                            | `date()`                            |
-| `TIME`                                        | `duckDbTime()`                            | `time()`                            |
-| `TIME WITH TIME ZONE`                         | `duckDbTime({ withTimezone: true })`      | same                                |
-| `TIME_NS`                                     | `duckDbTime({ duckDbType: 'TIME_NS' })`   | same                                |
+| DuckDB Type                                   | Drizzle Builder                                                     | With `--use-pg-time`                |
+| --------------------------------------------- | ------------------------------------------------------------------- | ----------------------------------- |
+| `TIMESTAMP`                                   | `duckDbTimestamp()`                                                 | `timestamp()`                       |
+| `TIMESTAMP WITH TIME ZONE`                    | `duckDbTimestamp({ withTimezone: true })`                           | `timestamp({ withTimezone: true })` |
+| `TIMESTAMPTZ_NS`                              | `duckDbTimestamp({ duckDbType: 'TIMESTAMPTZ_NS', mode: 'string' })` | same                                |
+| `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` | `duckDbTimestamp({ duckDbType: '...' })`                            | same                                |
+| `DATE`                                        | `duckDbDate()`                                                      | `date()`                            |
+| `TIME`                                        | `duckDbTime()`                                                      | `time()`                            |
+| `TIME WITH TIME ZONE`                         | `duckDbTime({ withTimezone: true })`                                | same                                |
+| `TIME_NS`                                     | `duckDbTime({ duckDbType: 'TIME_NS' })`                             | same                                |
 
 ### DuckDB-Specific Types
 

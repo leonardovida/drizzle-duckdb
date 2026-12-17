@@ -1,4 +1,5 @@
 import { sql, type SQLWrapper } from 'drizzle-orm';
+import { pgTable, text } from 'drizzle-orm/pg-core';
 import { isSQLWrapper, type SQL } from 'drizzle-orm/sql/sql';
 
 export type MotherDuckAccessTokenRow = {
@@ -80,6 +81,51 @@ export type MotherDuckDiveDeleteRow = {
   success: boolean;
 };
 
+export type MotherDuckGuideSummaryRow = {
+  id: string;
+  topic: string | null;
+  title: string;
+  description: string | null;
+  owner_id: string;
+  owner_name: string | null;
+  /** Organization visibility only. Use mdListGuideGrantees for individual grants. */
+  access: 'user' | 'organization' | (string & {});
+  current_version: number;
+  created_at: Date | string;
+  updated_at: Date | string | null;
+};
+
+export type MotherDuckGuideReference = {
+  type: 'catalog' | 'dive' | 'flight' | 'guide';
+  url: string | null;
+  schema: string | null;
+  table: string | null;
+  column: string | null;
+  view: string | null;
+  macro: string | null;
+  guide_id: string | null;
+  dive_id: string | null;
+  flight_id: string | null;
+  description: string | null;
+};
+
+export type MotherDuckGuideDetailRow = MotherDuckGuideSummaryRow & {
+  /** The requested version, which may differ from current_version. */
+  version: number;
+  version_change_comment: string | null;
+  version_external_id: string | null;
+  version_created_at: Date | string;
+  references: MotherDuckGuideReference[] | null;
+  content: string;
+};
+
+export type MotherDuckGuideVersionRow = {
+  version: number;
+  change_comment: string | null;
+  external_id: string | null;
+  created_at: Date | string;
+};
+
 export type MotherDuckFlightSummaryRow = {
   flight_id: string;
   flight_name: string;
@@ -98,19 +144,54 @@ export type MotherDuckFlightSummaryRow = {
  */
 export type MotherDuckFlightInstanceType = 'F4' | 'F8' | 'F16' | 'F32';
 
-export type MotherDuckFlightVersionRow = {
+/** The folder and commit MotherDuck read when syncing a Flight. */
+export type MotherDuckFlightGitHubSource = {
+  repo_full_name: string;
+  path: string;
+  ref: string;
+  commit_sha: string;
+  commit_subject: string | null;
+  tree_sha: string;
+};
+
+export type MotherDuckFlightGitHubSyncRow = MotherDuckFlightSummaryRow & {
+  github: MotherDuckFlightGitHubSource;
+  /** NULL when no check was posted, including when nothing changed. */
+  check_run_url: string | null;
+};
+
+export type MotherDuckGitHubInstallationRow = {
+  installation_id: bigint;
+  account_login: string;
+  status: 'active' | 'suspended' | 'disconnected' | null;
+  repository_selection: 'all' | 'selected' | null;
+  repositories: { repo_full_name: string; default_branch: string | null }[];
+};
+
+type FlightStringMap =
+  | { key: string; value: string }[]
+  | Record<string, string>
+  | Map<string, string>;
+
+/** md_list_flight_versions omits the source, dependencies and chart. */
+export type MotherDuckFlightVersionSummaryRow = {
   version_id: string;
   flight_id: string;
   flight_version: number;
   created_at: Date | string;
   access_token_name: string;
   flight_secret_names: string[];
-  config: Record<string, string> | Map<string, string> | null;
-  source_code: string;
-  requirements_txt: string | null;
+  config: FlightStringMap | null;
   max_runtime_sec?: number;
   /** Returned by MotherDuck clients from 1.5.5 on. */
   instance_type?: MotherDuckFlightInstanceType | (string & {}) | null;
+  /** Absent on older clients and NULL for versions created directly. */
+  origin?: { github: MotherDuckFlightGitHubSource | null } | null;
+};
+
+export type MotherDuckFlightVersionRow = MotherDuckFlightVersionSummaryRow & {
+  source_code: string;
+  requirements_txt: string | null;
   /**
    * The version's metadata, currently only a `chart` key when the Flight has
    * a chart. Returned by `md_get_flight_version` on current MotherDuck
@@ -118,11 +199,7 @@ export type MotherDuckFlightVersionRow = {
    * MAP values as key and value entries, so select `metadata['chart']` to read
    * the chart as a string.
    */
-  metadata?:
-    | { key: string; value: string }[]
-    | Record<string, string>
-    | Map<string, string>
-    | null;
+  metadata?: FlightStringMap | null;
 };
 
 export type MotherDuckFlightRunRow = {
@@ -130,7 +207,7 @@ export type MotherDuckFlightRunRow = {
   flight_id: string;
   flight_name: string;
   flight_version: number;
-  config: Record<string, string> | Map<string, string> | null;
+  config: FlightStringMap | null;
   run_number: number | bigint;
   is_scheduled: boolean;
   status: string;
@@ -147,6 +224,20 @@ export type MotherDuckFlightRunRow = {
   started_by_id?: string | null;
   /** Username of `started_by_id`. NULL once that user no longer exists. */
   started_by_name?: string | null;
+};
+
+/** Usage is reported per successful run. Use run history for failures. */
+export type MotherDuckFlightUsageRow = {
+  run_id: string;
+  start_time: Date | string | null;
+  end_time: Date | string;
+  user_id: string;
+  user_name: string | null;
+  flight_id: string;
+  flight_name: string;
+  flight_size: MotherDuckFlightInstanceType | (string & {});
+  trigger_type: 'manual' | 'scheduled';
+  flight_hours: number;
 };
 
 export type MotherDuckFlightLogLineRow = {
@@ -171,12 +262,16 @@ export type MotherDuckFlightCancelRunRow = {
   canceled_count: number | bigint;
 };
 
-export type MotherDuckFlightGranteeRow = {
-  /** NULL when the caller may read the Flight but not manage its grants. */
+type ObjectGrantee<Privilege extends string> = {
+  /** NULL when the caller may read the object but not manage its grants. */
   grantee_name: string | null;
   grantee_type: 'user' | 'role' | 'organization' | (string & {});
-  privilege: 'run' | (string & {});
+  privilege: Privilege | (string & {});
 };
+
+export type MotherDuckFlightGranteeRow = ObjectGrantee<'run'>;
+export type MotherDuckDiveGranteeRow = ObjectGrantee<'read'>;
+export type MotherDuckGuideGranteeRow = ObjectGrantee<'read'>;
 
 /** Flight metadata that `md_create_flight` and `md_update_flight` accept. */
 export type MotherDuckFlightMetadata = {
@@ -244,6 +339,16 @@ export type MotherDuckJobVersionRow = {
   requirements_txt: string | null;
 };
 
+/** @deprecated Use MotherDuckFlightVersionSummaryRow with mdListFlightVersions. */
+export type MotherDuckJobVersionSummaryRow = Omit<
+  MotherDuckJobVersionRow,
+  'source_code' | 'requirements_txt' | 'config'
+> & {
+  config: FlightStringMap | null;
+  source_code: null;
+  requirements_txt: null;
+};
+
 /** @deprecated Use MotherDuckFlightRunRow. */
 export type MotherDuckJobRunRow = {
   run_id: string;
@@ -292,6 +397,24 @@ export interface MotherDuckFlightLogOptions extends MotherDuckPaginationOptions 
 
 export interface MotherDuckListDivesOptions extends MotherDuckPaginationOptions {
   includeOrgShares?: boolean | SQLWrapper;
+}
+
+export type MotherDuckGuideReferenceInput =
+  | { type: 'dive' | 'flight' | 'guide'; uuid: string }
+  | {
+      type: 'catalog';
+      url: string;
+      schema?: string;
+      table?: string;
+      column?: string;
+      view?: string;
+      macro?: string;
+    };
+
+export interface MotherDuckListGuidesOptions extends MotherDuckPaginationOptions {
+  /** Include the topic and its subtopics. */
+  topic?: string | SQLWrapper;
+  reference?: MotherDuckGuideReferenceInput | SQLWrapper;
 }
 
 /** A share or database a Dive reads from, as `md_create_dive` accepts it. */
@@ -362,6 +485,29 @@ export interface MotherDuckUpdateFlightOptions {
   metadata?: MotherDuckFlightMetadata | SQLWrapper | null;
 }
 
+interface FlightGitHubOptions {
+  /**
+   * Apply flight.metadata.json settings. On update this clears config and
+   * secret names missing from the file. Defaults to false.
+   */
+  includeConfig?: boolean | SQLWrapper | null;
+  /** Apply schedule_cron, including an empty string to clear it. Defaults to false. */
+  includeSchedule?: boolean | SQLWrapper | null;
+  /** NULL uses the folder's default on create and keeps the current name on update. */
+  name?: string | SQLWrapper | null;
+}
+
+export interface MotherDuckCreateFlightFromGitHubOptions extends FlightGitHubOptions {
+  /** owner/repo[@ref][:path]. Omit ref for the default branch or path for the root. */
+  github: string | SQLWrapper;
+}
+
+export interface MotherDuckUpdateFlightFromGitHubOptions extends FlightGitHubOptions {
+  flightId: string | SQLWrapper;
+  /** Omit or pass NULL to reuse the last GitHub source for this Flight. */
+  github?: string | SQLWrapper | null;
+}
+
 export interface MotherDuckRunFlightOptions {
   config?: Record<string, string | null> | SQLWrapper | null;
 }
@@ -430,9 +576,12 @@ const motherDuckTableFunctionNameList = [
   'parquet_kv_metadata',
   'parquet_bloom_probe',
   'parquet_full_metadata',
+  'parquet_page_index',
+  'read_single_parquet_file',
   'read_csv',
   'read_csv_auto',
   'sniff_csv',
+  'read_single_csv_file',
   'read_json',
   'read_json_auto',
   'read_ndjson',
@@ -440,10 +589,12 @@ const motherDuckTableFunctionNameList = [
   'read_json_objects',
   'read_json_objects_auto',
   'read_ndjson_objects',
+  'read_single_json_file',
   'read_text',
   'read_blob',
   'read_duckdb',
   'read_avro',
+  'read_single_avro_file',
   'glob',
   'dbgen',
   'dsdgen',
@@ -454,6 +605,21 @@ const motherDuckTableFunctionNameList = [
   'iceberg_scan',
   'iceberg_partition_stats',
   'iceberg_column_stats',
+  'iceberg_manifests',
+  'iceberg_schemas',
+  'iceberg_partition_specs',
+  'iceberg_history',
+  'iceberg_refs',
+  'iceberg_files',
+  'iceberg_partitions',
+  'iceberg_scan_plan',
+  'iceberg_table_properties',
+  'set_iceberg_table_properties',
+  'remove_iceberg_table_properties',
+  'iceberg_schema_properties',
+  'set_iceberg_schema_properties',
+  'remove_iceberg_schema_properties',
+  'iceberg_load_table_response',
   'st_read',
   'st_readosm',
   'ducklake_snapshots',
@@ -461,6 +627,7 @@ const motherDuckTableFunctionNameList = [
   'ducklake_table_info',
   'ducklake_table_insertions',
   'ducklake_table_deletions',
+  'ducklake_table_changes',
   'ducklake_current_snapshot',
   'ducklake_last_committed_snapshot',
   'ducklake_merge_adjacent_files',
@@ -623,12 +790,21 @@ function motherDuckOptionalMapArg(
   return value === undefined ? undefined : motherDuckMapArg(value);
 }
 
+// Named strings such as Flight names and Python source are always scalar.
+// The column is only a parameter encoder. It keeps the session from treating
+// text such as "{1,2}" as a Postgres array literal.
+const namedText = pgTable('md_parameter', { value: text('value') }).value;
+
 function motherDuckNamedParams(parameters: NamedParameter[]): SQL {
   const chunks: SQL[] = [];
 
   for (const { name, value } of parameters) {
     if (value !== undefined) {
-      chunks.push(sql`${sql.raw(name)} = ${motherDuckArg(value)}`);
+      const arg =
+        typeof value === 'string'
+          ? sql.param(value, namedText)
+          : motherDuckArg(value);
+      chunks.push(sql`${sql.raw(name)} = ${arg}`);
     }
   }
 
@@ -697,7 +873,7 @@ function motherDuckJobRunView(source: SQL): SQL {
   ]);
 }
 
-function motherDuckJobVersionView(source: SQL): SQL {
+function motherDuckJobVersionView(source: SQL, detail: boolean): SQL {
   return motherDuckCompatibilityView(source, 'md_job_versions', [
     'version_id',
     ['flight_id', 'job_id'],
@@ -706,8 +882,9 @@ function motherDuckJobVersionView(source: SQL): SQL {
     ['access_token_name', 'md_token_name'],
     ['flight_secret_names', 'md_secret_names'],
     'config',
-    'source_code',
-    'requirements_txt',
+    // The list function omits both fields. Older clients got typed NULLs.
+    detail ? 'source_code' : ['NULL::VARCHAR', 'source_code'],
+    detail ? 'requirements_txt' : ['NULL::VARCHAR', 'requirements_txt'],
   ]);
 }
 
@@ -988,6 +1165,14 @@ export function mdListDiveVersions(
   );
 }
 
+/**
+ * Who holds which privilege on a Dive, as `SHOW GRANTS ON DIVE` lists it.
+ * Grant and revoke access with `GRANT READ ON DIVE` and `REVOKE READ ON DIVE`.
+ */
+export function mdListDiveGrantees(diveId: string | SQLWrapper): SQL {
+  return sql`md_list_dive_grantees(CAST(${motherDuckArg(diveId)} AS UUID))`;
+}
+
 export function mdGetDiveVersion(
   id: string | SQLWrapper,
   version: number | SQLWrapper
@@ -998,6 +1183,85 @@ export function mdGetDiveVersion(
   );
 }
 
+function guideReferenceArg(
+  reference: MotherDuckListGuidesOptions['reference']
+): SQLWrapper | undefined {
+  if (reference === undefined || isSQLWrapper(reference)) return reference;
+  const catalog = reference.type === 'catalog' ? reference : undefined;
+  if (catalog) {
+    if (!catalog.url?.startsWith('md:')) {
+      throw new Error('A Guide catalog reference requires an md: URL');
+    }
+    const targets = [catalog.table, catalog.view, catalog.macro].filter(
+      Boolean
+    );
+    if (targets.length > 1 || (targets.length && !catalog.schema)) {
+      throw new Error(
+        'Specify a schema and only one table, view or macro in a Guide reference'
+      );
+    }
+    if (catalog.column && !catalog.table) {
+      throw new Error('A Guide column reference requires a table');
+    }
+  }
+  const uuid = reference.type === 'catalog' ? null : reference.uuid;
+  if (!catalog && !uuid)
+    throw new Error('A Guide object reference requires a UUID');
+
+  // The lookup takes one STRUCT, with a UUID input even though the result
+  // separates guide_id, dive_id and flight_id.
+  return sql`struct_pack(
+    "type" := ${sql.param(reference.type)},
+    url := ${sql.param(catalog?.url ?? null)},
+    "schema" := ${sql.param(catalog?.schema ?? null)},
+    "table" := ${sql.param(catalog?.table ?? null)},
+    "column" := ${sql.param(catalog?.column ?? null)},
+    "view" := ${sql.param(catalog?.view ?? null)},
+    "macro" := ${sql.param(catalog?.macro ?? null)},
+    uuid := CAST(${sql.param(uuid)} AS UUID),
+    description := NULL::VARCHAR
+  )`;
+}
+
+/** List visible Guides, optionally filtered by topic subtree or reference. */
+export function mdListGuides(options: MotherDuckListGuidesOptions = {}): SQL {
+  return motherDuckNamedFunction('md_list_guides', [
+    { name: 'topic', value: options.topic },
+    { name: 'reference', value: guideReferenceArg(options.reference) },
+    ...motherDuckPagedParams(options),
+  ]);
+}
+
+/** Read the latest version by default, or a specific version with its content. */
+export function mdGetGuide(
+  id: string | SQLWrapper,
+  version?: number | SQLWrapper
+): SQL {
+  return motherDuckNamedFunction('md_get_guide', [
+    { name: 'id', value: sql`CAST(${motherDuckArg(id)} AS UUID)` },
+    { name: 'version', value: version },
+  ]);
+}
+
+export function mdListGuideVersions(
+  id: string | SQLWrapper,
+  options: MotherDuckPaginationOptions = {}
+): SQL {
+  return motherDuckNamedFunction(
+    'md_list_guide_versions',
+    motherDuckIdPagedParams(
+      'id',
+      sql`CAST(${motherDuckArg(id)} AS UUID)`,
+      options
+    )
+  );
+}
+
+/** The read grants returned by SHOW GRANTS ON GUIDE. */
+export function mdListGuideGrantees(id: string | SQLWrapper): SQL {
+  return sql`md_list_guide_grantees(CAST(${motherDuckArg(id)} AS UUID))`;
+}
+
 export function motherDuckTableFunction(
   name: MotherDuckTableFunction,
   args: readonly MotherDuckSqlArgument[] = [],
@@ -1005,17 +1269,29 @@ export function motherDuckTableFunction(
 ): SQL {
   const chunks: SQL[] = args.map((arg) => sql`${motherDuckArg(arg)}`);
 
+  const names = new Set<string>();
   for (const [paramName, value] of Object.entries(options.named ?? {})) {
     if (value !== undefined) {
-      chunks.push(
-        sql`${sql.raw(assertNamedParameterName(paramName))} = ${motherDuckArg(
-          value
-        )}`
-      );
+      const key = assertNamedParameterName(paramName).toLowerCase();
+      if (names.has(key) || (key === 'md_run' && options.mdRun !== undefined)) {
+        throw new Error(
+          `Duplicate MotherDuck table function parameter "${paramName}"`
+        );
+      }
+      names.add(key);
+      chunks.push(sql`${sql.raw(paramName)} = ${motherDuckArg(value)}`);
     }
   }
 
-  if (options.mdRun) {
+  if (
+    name === 'ducklake_table_changes' &&
+    (options.mdRun !== undefined || names.has('md_run'))
+  ) {
+    throw new Error(
+      'ducklake_table_changes is a macro and does not accept md_run'
+    );
+  }
+  if (options.mdRun !== undefined) {
     chunks.push(sql`md_run = ${motherDuckArg(assertRunMode(options.mdRun))}`);
   }
 
@@ -1024,6 +1300,11 @@ export function motherDuckTableFunction(
     sql`, `
   )})`;
 }
+
+export const motherDuckReadAvro = (
+  path: string | readonly string[] | SQLWrapper,
+  options?: MotherDuckTableFunctionOptions
+) => motherDuckTableFunction('read_avro', [path], options);
 
 export const motherDuckReadParquet = (
   path: MotherDuckSqlArgument,
@@ -1068,6 +1349,62 @@ export function mdCreateFlight(options: MotherDuckCreateFlightOptions): SQL {
     { name: 'max_runtime_sec', value: options.maxRuntimeSec },
     { name: 'instance_type', value: options.instanceType },
     { name: 'metadata', value: motherDuckFlightMetadataArg(options.metadata) },
+  ]);
+}
+
+/** List the organization's GitHub App installations and visible repositories. */
+export function mdListGitHubInstallations(): SQL {
+  return sql`md_list_github_installations()`;
+}
+
+function flightGitHubParams(
+  options:
+    | MotherDuckCreateFlightFromGitHubOptions
+    | MotherDuckUpdateFlightFromGitHubOptions
+): NamedParameter[] {
+  if (typeof options.name === 'string' && !options.name.trim()) {
+    throw new Error('MotherDuck Flight name must not be empty');
+  }
+  if (typeof options.github === 'string' && !options.github.trim()) {
+    throw new Error('MotherDuck Flight GitHub source must not be empty');
+  }
+  return [
+    { name: 'github', value: options.github },
+    { name: 'include_config', value: options.includeConfig },
+    { name: 'include_schedule', value: options.includeSchedule },
+    { name: 'name', value: options.name },
+  ];
+}
+
+/** Create a Flight from a GitHub folder and return the commit read. */
+export function mdCreateFlightFromGitHub(
+  options: MotherDuckCreateFlightFromGitHubOptions
+): SQL {
+  if (options.github == null) {
+    throw new Error('MotherDuck Flight GitHub source is required');
+  }
+  return motherDuckNamedFunction(
+    'md_create_flight_from_github',
+    flightGitHubParams(options)
+  );
+}
+
+/**
+ * Re-read a GitHub folder once. Missing requirements.txt or chart.mmd clears
+ * the corresponding field. An unchanged Flight can keep its version.
+ */
+export function mdUpdateFlightFromGitHub(
+  options: MotherDuckUpdateFlightFromGitHubOptions
+): SQL {
+  if (
+    options.flightId == null ||
+    (typeof options.flightId === 'string' && !options.flightId.trim())
+  ) {
+    throw new Error('MotherDuck Flight ID is required');
+  }
+  return motherDuckNamedFunction('md_update_flight_from_github', [
+    { name: 'flight_id', value: options.flightId },
+    ...flightGitHubParams(options),
   ]);
 }
 
@@ -1129,6 +1466,11 @@ export function mdCancelFlightRun(
     'md_cancel_flight_run',
     motherDuckIdRunParams('flight_id', flightId, runNumber)
   );
+}
+
+/** Per-run Flight usage. Requires access to MotherDuck query history. */
+export function mdFlightUsage(): SQL {
+  return sql`md_flight_usage()`;
 }
 
 export function mdListFlightRuns(
@@ -1312,7 +1654,7 @@ export function mdJobVersions(
   jobId: string | SQLWrapper,
   options: MotherDuckPaginationOptions = {}
 ): SQL {
-  return motherDuckJobVersionView(mdListFlightVersions(jobId, options));
+  return motherDuckJobVersionView(mdListFlightVersions(jobId, options), false);
 }
 
 /** @deprecated Use mdGetFlightVersion. */
@@ -1320,5 +1662,8 @@ export function mdGetJobVersion(
   jobId: string | SQLWrapper,
   versionNumber: number | SQLWrapper
 ): SQL {
-  return motherDuckJobVersionView(mdGetFlightVersion(jobId, versionNumber));
+  return motherDuckJobVersionView(
+    mdGetFlightVersion(jobId, versionNumber),
+    true
+  );
 }

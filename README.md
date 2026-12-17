@@ -7,7 +7,7 @@
 [![npm version](https://img.shields.io/npm/v/@duckdbfan/drizzle-duckdb)](https://www.npmjs.com/package/@duckdbfan/drizzle-duckdb)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
-[Documentation](https://leonardovida.github.io/drizzle-duckdb/) • [LLM Context](https://leonardovida.github.io/drizzle-duckdb/llms.txt) • [Examples](./example) • [Contributing](#contributing)
+[Version 2 documentation](https://github.com/leonardovida/drizzle-duckdb/tree/2.x/docs) • [Agent guide](./docs/llms.txt) • [Examples](./example) • [Contributing](#contributing)
 
 </div>
 
@@ -15,7 +15,7 @@
 
 **Drizzle DuckDB** brings [Drizzle ORM](https://orm.drizzle.team/) to [DuckDB](https://duckdb.org/), the in-process analytical database. You get Drizzle's type-safe query builder, migrations and TypeScript inference on top of DuckDB. It works with in-memory databases, local files, [MotherDuck](https://motherduck.com/) and Postgres servers running [`pg_duckdb`](https://github.com/duckdb/pg_duckdb).
 
-> **Status:** Experimental. Query building, migrations and type inference are stable. Some DuckDB-specific types and edge cases are still being refined.
+> **Stable release for Drizzle ORM 0.x.** Install `@duckdbfan/drizzle-duckdb` from npm (`latest`). For Drizzle ORM 1.0 release candidates, use the [public v3 preview](https://leonardovida.github.io/drizzle-duckdb/reference/upgrading-to-v3) with `@duckdbfan/drizzle-duckdb@next` and `drizzle-orm@rc`.
 
 Every docs page has a **Markdown (raw)** button with LLM-friendly source.
 
@@ -29,7 +29,7 @@ bun add @duckdbfan/drizzle-duckdb drizzle-orm @duckdb/node-api
 | Requirement        | Supported versions                                                                  |
 | ------------------ | ----------------------------------------------------------------------------------- |
 | `drizzle-orm`      | 0.40.1 or newer, below 0.46.0                                                       |
-| `@duckdb/node-api` | 1.4.4 or newer, below 1.6.0, including `-r.N` builds such as `1.5.6-r.2`            |
+| `@duckdb/node-api` | 1.4.4 to below 1.6.0, or 2.0.1 to below 2.1.0, including `-r.N` builds such as `2.0.1-r.1` |
 | Runtime            | Node.js 18.17 or newer (22, 24 or 26 recommended), or Bun                           |
 
 ## Quick Start
@@ -230,7 +230,7 @@ DuckDB differs from Postgres here:
 
 - There is no `SAVEPOINT`. Nested transactions reuse the outer one, so an inner rollback aborts everything.
 - Without a pool, other `db` queries wait while a transaction is open on the shared connection, instead of joining it.
-- Any failed statement aborts the whole transaction. Catching the error inside the callback does not keep earlier writes. `db.transaction()` rolls back and rejects.
+- DuckDB 2.0 aborts the transaction on any failed statement. DuckDB 1.x keeps it open after parser, binder and catalog errors. If DuckDB aborts a transaction, catching the error inside the callback cannot save earlier writes.
 - The `config` argument (`isolationLevel`, `accessMode`, `deferrable`) is deprecated and ignored with a one-time warning, because DuckDB has no `SET TRANSACTION`.
 
 ## Migrations
@@ -272,7 +272,8 @@ The package ships composable SQL helpers for analytical work:
 
 - OLAP helpers such as `sumN`, `percentileCont`, window helpers and the `olap()` grouped measures builder.
 - Lance vector, full-text and hybrid search.
-- MotherDuck table functions for Dives, Flights, file listings and access tokens, plus session identity scalars such as `mdCurrentEmail()` and `mdIsRoleInSession()`.
+- MotherDuck table functions for Dives, Flights, Guides, file listings and access tokens, plus session identity scalars such as `mdCurrentEmail()` and `mdIsRoleInSession()`. Use `mdListGuides()` to find Guides by topic or reference and `mdListGuideGrantees(id)` to check read access.
+- With a current MotherDuck extension for DuckDB 2.0.1, [sync a Flight from GitHub](https://leonardovida.github.io/drizzle-duckdb/api/olap-helpers#sync-a-flight-from-github) with `mdCreateFlightFromGitHub()` or `mdUpdateFlightFromGitHub()`. Read the commit from `origin.github` on a Flight version and query hours per run with `mdFlightUsage()`.
 - Typed MotherDuck AI builders: `mdPromptJev()` classifies text or images and `mdPrompt()` generates text or structured output.
 - `duckLakeMergeAdjacentFiles()` for DuckLake compaction.
 - Batch and Arrow reads through `db.executeBatches()`, `db.executeBatchesRaw()` and `db.executeArrow()`.

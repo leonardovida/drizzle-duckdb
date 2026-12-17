@@ -11,7 +11,7 @@ Install Drizzle DuckDB and its peer dependencies, `drizzle-orm` and `@duckdb/nod
 
 {: .warning }
 
-> Install `@duckdbfan/drizzle-duckdb`.
+> **Stable release for Drizzle ORM 0.x.** Install `@duckdbfan/drizzle-duckdb` from npm (`latest`). For Drizzle ORM 1.0 release candidates, use the [public v3 preview](https://leonardovida.github.io/drizzle-duckdb/reference/upgrading-to-v3) with `@duckdbfan/drizzle-duckdb@next` and `drizzle-orm@rc`.
 
 ## Package Installation
 
@@ -42,7 +42,7 @@ yarn add @duckdbfan/drizzle-duckdb drizzle-orm @duckdb/node-api
 ## Peer Dependencies
 
 - **`drizzle-orm`**: version 0.40.1 or newer, below 0.46.0.
-- **`@duckdb/node-api`**: version 1.4.4 or newer, below 1.6.0. The `-r.N` release builds in that range, such as `1.4.4-r.1` and `1.5.6-r.2`, also match. The repository develops and tests against `1.5.6-r.2`.
+- **`@duckdb/node-api`**: version 1.4.4 or newer and below 1.6.0, or 2.0.1 or newer and below 2.1.0. The `-r.N` release builds in those ranges, such as `1.4.4-r.1`, `1.5.6-r.2` and `2.0.1-r.1`, also match. 2.0.0 is excluded because MotherDuck does not accept DuckDB 2.0.0 clients. The repository develops and tests against `2.0.1-r.1`, and CI also runs the suite on `1.4.4-r.1`, `1.5.0-r.1` and `1.5.6-r.2`.
 
 ## Requirements
 

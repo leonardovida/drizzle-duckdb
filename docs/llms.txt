@@ -1,6 +1,6 @@
 # Drizzle DuckDB
 
-> DuckDB dialect for Drizzle ORM. Type-safe DuckDB for TypeScript.
+> **Stable release for Drizzle ORM 0.x.** Install `@duckdbfan/drizzle-duckdb` from npm (`latest`). For Drizzle ORM 1.0 release candidates, use the [public v3 preview](https://leonardovida.github.io/drizzle-duckdb/reference/upgrading-to-v3) with `@duckdbfan/drizzle-duckdb@next` and `drizzle-orm@rc`.
 
 ## Overview
 
@@ -13,13 +13,14 @@ npm install @duckdbfan/drizzle-duckdb drizzle-orm @duckdb/node-api
 ```
 
 - Peer `drizzle-orm`: 0.40.1 or newer, below 0.46.0.
-- Peer `@duckdb/node-api` (required): 1.4.4 or newer, below 1.6.0, including `-r.N` builds such as 1.4.4-r.1 and 1.5.6-r.1. The repository develops against 1.5.6-r.1.
+- Peer `@duckdb/node-api` (required): 1.4.4 or newer and below 1.6.0, or 2.0.1 or newer and below 2.1.0, including `-r.N` builds such as `1.4.4-r.1`, `1.5.6-r.2` and `2.0.1-r.1`. 2.0.0 is excluded because MotherDuck rejects DuckDB 2.0.0 clients. The repository develops against `2.0.1-r.1`.
 - Node.js 18.17 or newer (22 or 24 recommended). Bun also works.
 
 ## Quick Start
 
 ```typescript
 import { drizzle } from '@duckdbfan/drizzle-duckdb';
+import { sql } from 'drizzle-orm';
 import { pgTable, integer, text } from 'drizzle-orm/pg-core';
 
 const users = pgTable('users', {
@@ -27,13 +28,16 @@ const users = pgTable('users', {
   name: text('name').notNull(),
 });
 
-// Connection string: async, creates a pool of 4 connections by default
 const db = await drizzle(':memory:');
-
-const allUsers = await db.select().from(users);
-
-// Closes the pool and the DuckDB instance
-await db.close();
+try {
+  // pgTable describes a table. Run DDL or migrate() to create it.
+  await db.execute(sql`create table users(id integer primary key, name text not null)`);
+  await db.insert(users).values({ id: 1, name: 'Ada' });
+  const [user] = await db.select().from(users);
+  console.log(user?.name); // Ada
+} finally {
+  await db.close();
+}
 ```
 
 ## Choosing an API
@@ -88,6 +92,7 @@ Import from '@duckdbfan/drizzle-duckdb' (browser-safe copies in '@duckdbfan/driz
 - duckDbUnion: tagged values (UNION). Values are `{ tag, value }` objects for both reads and writes.
 - duckDbMap: key-value pairs (MAP). Reads return `[{ key, value }]` entries at runtime even though the TypeScript type is a Record. Use `Object.fromEntries` to convert.
 - duckDbJson: JSON data (use instead of pg json/jsonb). A JS string is sent as raw JSON text, so pass `JSON.stringify('hello')` to store a JSON string.
+- DuckDB 2.0 supports duckDbTimestamp('at', { duckDbType: 'TIMESTAMPTZ_NS', mode: 'string' }) for exact UTC instants. Pass a string to preserve nanoseconds.
 - duckDbTimestamp: timestamps. Binds natively on Node.js. Uses SQL literals on Bun, when DRIZZLE_DUCKDB_FORCE_LITERAL_TIMESTAMPS is set, or with `bindMode: 'literal'`. Both paths store the same value: strings without an offset are UTC, and a naive TIMESTAMP string with an offset is converted to UTC. `mode: 'string'` returns DuckDB text, '2024-01-15 10:30:00' for TIMESTAMP (no offset) and '2024-01-15 10:30:00+00' for TIMESTAMPTZ (UTC).
 - duckDbInterval: reads return DuckDB interval text such as '02:30:00', not an object.
 - duckDbBlob: reads return a Buffer.
@@ -133,22 +138,26 @@ Import from '@duckdbfan/drizzle-duckdb' (browser-safe copies in '@duckdbfan/driz
 
 ## MotherDuck Helpers
 
-- Metadata and Dives table functions: mdAccessTokens(), mdListDives(), mdGetDive(), mdCreateDive(), mdUpdateDiveMetadata(), mdUpdateDiveContent(), mdUpdateDiveStatus(), mdDeleteDive(), mdListDiveVersions(), mdGetDiveVersion(). Dive listing and version rows may include required_resources. Dive summary rows carry status (draft, ready, endorsed or archived). mdCreateDive() and mdUpdateDiveContent() accept requiredResources as { url, alias } objects.
+- Metadata and Dives table functions: mdAccessTokens(), mdListDives(), mdGetDive(), mdCreateDive(), mdUpdateDiveMetadata(), mdUpdateDiveContent(), mdUpdateDiveStatus(), mdDeleteDive(), mdListDiveVersions(), mdGetDiveVersion(), mdListDiveGrantees(). New Dives are private to their owner. mdListDives() lists owned Dives, and includeOrgShares: true adds Dives shared with the caller. mdListDiveGrantees(diveId) lists grantee_name, grantee_type and privilege (read), as SHOW GRANTS ON DIVE does. Grant access with GRANT READ ON DIVE. Dive listing and version rows may include required_resources. Dive summary rows carry status (draft, ready, endorsed or archived). mdCreateDive() and mdUpdateDiveContent() accept requiredResources as { url, alias } objects.
+- mdListGuides({ topic, reference, limit, offset }) finds visible Guides. mdGetGuide(id, version?) reads their content. mdListGuideVersions(id) lists versions and mdListGuideGrantees(id) lists read grants.
+- Use MotherDuckFlightVersionSummaryRow for mdListFlightVersions() and MotherDuckFlightVersionRow for mdGetFlightVersion(). Only the latter includes source and dependencies.
+- With a current MotherDuck extension for DuckDB 2.0.1, mdListGitHubInstallations() lists readable repositories. mdCreateFlightFromGitHub({ github: 'owner/repo@main:flights/daily' }) and mdUpdateFlightFromGitHub({ flightId }) each sync once and can post a GitHub check. Pass includeConfig or includeSchedule to apply settings or schedules from flight.metadata.json. Both default to false. On update, null or omitted github reuses the last GitHub source and null or omitted name keeps the name. Missing requirements.txt or chart.mmd clears dependencies or the chart. With includeConfig enabled, missing config and secret names are cleared too. MotherDuckFlightGitHubSyncRow includes github and a nullable check_run_url. Both version helpers expose origin?.github?.commit_sha when available.
+- mdFlightUsage() requires a current MotherDuck extension for DuckDB 2.0.1 and query history access. MotherDuckFlightUsageRow has one row per reported successful run, with run_id, start_time, end_time, user_id, user_name, flight_id, flight_name, flight_size, trigger_type and flight_hours. Use mdListFlightRuns(flightId) for history including failed runs.
 - mdListFiles(path, { limit }) lists one level of an s3:// or azure:// path with MotherDuck secrets.
 - Session identity scalars: mdCurrentEmail(), mdSessionRoles(), mdIsRoleInSession(role or roles).
 - Role introspection table functions, callable from SELECT and by read-only callers: mdListRoles() (SHOW ALL ROLES), mdListRoleMembers(role) (SHOW USERS OF ROLE and SHOW ROLES OF ROLE in one layout with member_type, member_name, email, is_service_account, role_type, granted_at), mdListRolesGrantedToUser(user) and mdListRolesGrantedToRole(role) (role_name, role_type, is_direct, granted_at). Filter mdListRoleMembers() on email to find a username.
 - Flight table functions: mdListFlights(), mdCreateFlight(), mdGetFlight(), mdUpdateFlight(), mdDeleteFlight(), mdRunFlight(), mdCancelFlightRun(), mdListFlightRuns(), mdGetFlightRun(), mdGetFlightLogs(), mdListFlightVersions(), mdGetFlightVersion(). mdGetFlightLogs() accepts limit, offset, and asc or desc order. mdCreateFlight() and mdUpdateFlight() accept maxRuntimeSec and instanceType (F4, F8, F16 or F32, limited by plan). Flight version rows carry instance_type. Flight run rows carry started_by_id and started_by_name, NULL for scheduled runs. mdListFlights() accepts ownerOnly. mdRunFlight() also runs Flights another user gave you run access on, as the owner. mdListFlights() does not list Flights you hold only run access on. With run access alone, mdGetFlightRun() reads the runs you started, while mdListFlightRuns() and mdGetFlightLogs() stay limited to the owner and organization admins. mdCreateFlight() and mdUpdateFlight() accept metadata: { chart }, where an empty chart clears it and a null chart leaves it unchanged. MotherDuck rejects an mdUpdateFlight() call whose only field is metadata {} or { chart: null }, because that metadata changes nothing. mdGetFlightVersion() returns it in a metadata MAP column, so select metadata['chart']. mdListFlightGrantees(flightId) lists grantee_name, grantee_type and privilege, as SHOW GRANTS ON FLIGHT does. Deprecated aliases mdFlights(), mdFlightRuns(), mdFlightLogs(), mdFlightVersions() and the mdJobs() family remain exported.
 - Flight helper optional fields use undefined to omit a parameter and null to emit SQL NULL. Config keys must not be empty, cannot contain = or NULL bytes, and cannot use reserved names MOTHERDUCK_TOKEN, MOTHERDUCK_FLIGHTS_RUN, MOTHERDUCK_FLIGHT_ID, MOTHERDUCK_FLIGHT_RUN_ID or MOTHERDUCK_HOST. An empty config object emits a typed empty MAP and an empty flightSecretNames array emits a typed empty VARCHAR[] list. The deprecated mdFlightLogs() and mdJobRunLogs() blobs join lines in line_number order, descending when order is desc. Flight secret params are exposed as <SECRET_NAME>_<KEY> environment variables.
-- File scans with run placement: motherDuckReadParquet, motherDuckReadCsvAuto, motherDuckReadJsonAuto, motherDuckTableFunction.
+- File scans with run placement: motherDuckReadAvro, motherDuckReadParquet, motherDuckReadCsvAuto, motherDuckReadJsonAuto, motherDuckTableFunction. motherDuckTableFunction('ducklake_table_changes', [catalog, schema, table, startSnapshot, endSnapshot]) reads DuckLake row changes between snapshots and does not accept mdRun. With a DuckDB 2.0.1 client, motherDuckTableFunction() also accepts parquet_page_index, read_single_parquet_file, read_single_csv_file, read_single_json_file, read_single_avro_file and the Iceberg metadata functions iceberg_manifests, iceberg_schemas, iceberg_partition_specs, iceberg_history, iceberg_refs, iceberg_files, iceberg_partitions and iceberg_scan_plan (named row_filter and produce_sequence_number). The Iceberg table and schema property functions and iceberg_load_table_response are allowed too.
 - mdPromptJev(input, options): builds a prompt_jev call with the question settings as SQL constants. Needs a @duckdb/node-api 1.5.5 client. Modes: instructions alone (yes or no probability), choice, score, noul, multipleChoice, box, or a questions record. The input is text, image bytes (a Uint8Array sent as a bare BLOB named image), one { image, name?, format? } image, or a list of { name, image, format } images. A SQL expression alone is text, so wrap a BLOB column as { image: column }. Constant images must be under 4 MiB, column and read_blob images under 8 MiB. box and box questions need image input, and batchSize is not allowed with images. The SQL result type follows the options. It throws on missing or empty instructions, an empty questions record, empty criteria lists, and choice or score questions without criteria.
 - mdPrompt(input, options): builds prompt() with model, temperature, reasoningEffort, struct, structDescr, jsonSchema or returnType inlined as constants. Pass the decoded type as a generic for structured output.
-- duckLakeMergeAdjacentFiles(catalog, options): compacts DuckLake data files. newerThan and olderThan work on MotherDuck DuckLake only.
+- duckLakeMergeAdjacentFiles(catalog, options): compacts DuckLake data files. newerThan and olderThan work on MotherDuck DuckLake and with the DuckLake extension for DuckDB 2.0.1, not with the one for 1.5.6.
 
 ## Important Notes
 
 - Do NOT use Postgres json or jsonb columns. Use duckDbJson() instead.
-- DuckDB 1.4.x and 1.5.x do not support SAVEPOINT. Nested transactions reuse the outer transaction and mark it for rollback on nested errors.
-- DuckDB aborts the whole transaction when a statement fails at execution time. If the callback catches that error and continues, `db.transaction` rejects with "DuckDB aborted the transaction because a statement inside it failed..." and the statement error as `cause`. No changes are committed. Parser and catalog errors do not abort the transaction.
+- DuckDB 1.x and 2.0 do not support SAVEPOINT. Nested transactions reuse the outer transaction and mark it for rollback on nested errors. The driver sends no SAVEPOINT on DuckDB connections. pg_duckdb clients still probe for it.
+- DuckDB aborts the whole transaction when a statement fails at execution time. If the callback catches that error and continues, `db.transaction` rejects with "DuckDB aborted the transaction because a statement inside it failed..." and the statement error as `cause`. No changes are committed. DuckDB 1.x keeps the transaction open after parser, binder and catalog errors. DuckDB 2.0 aborts it on every failed statement.
 - DECIMAL values selected through numeric() columns with db.select() are exact strings. numeric() columns in relational queries are exact strings too. Raw db.execute() results, SQL expressions, streams and executeArrow() read DECIMAL as JavaScript numbers, which can lose precision. Cast to VARCHAR in SQL or set `decimalMode: 'string'` for exact values there.
 - A column type that @duckdb/node-api cannot convert to JavaScript throws an error naming the column. Cast it in SQL.
 - DuckDB runs one query per connection. Use the pool for parallel queries. Temp views and other session state exist only on the connection that created them.

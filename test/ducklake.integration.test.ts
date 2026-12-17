@@ -1,4 +1,4 @@
-import { DuckDBInstance } from '@duckdb/node-api';
+import { DuckDBInstance, version as duckDbVersion } from '@duckdb/node-api';
 import { sql } from 'drizzle-orm';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ import {
   duckLakeMergeAdjacentFiles,
   type DuckLakeMergeAdjacentFilesRow,
 } from '../src/ducklake.ts';
+import { motherDuckTableFunction } from '../src/motherduck.ts';
 import { createDuckDBConnectionPool } from '../src/pool.ts';
 
 async function canLoadDuckLake(): Promise<boolean> {
@@ -33,6 +34,7 @@ async function canLoadDuckLake(): Promise<boolean> {
 }
 
 const ducklakeAvailable = await canLoadDuckLake();
+const duckDbMajor = Number(duckDbVersion().replace(/^v/, '').split('.')[0]);
 if (!ducklakeAvailable && process.env.REQUIRE_DUCKLAKE === '1') {
   throw new Error(
     'DuckLake extension is required for this integration run but could not be installed or loaded'
@@ -260,6 +262,95 @@ describe.skipIf(!ducklakeAvailable)('DuckLake attach integration', () => {
         sql`select count(*)::int as total from events`
       );
       expect(total).toBe(3);
+    } finally {
+      await db.close();
+    }
+  });
+
+  // The DuckLake extension for DuckDB 1.5.6 rejects newer_than and
+  // older_than. The one for DuckDB 2.0.1 accepts them.
+  test.skipIf(duckDbMajor < 2)(
+    'duckLakeMergeAdjacentFiles limits the merge to a time window',
+    async () => {
+      const db = await drizzle(':memory:', {
+        ducklake: {
+          catalog: join(directory, 'meta.ducklake'),
+          alias: 'lake',
+          attachOptions: {
+            dataPath: join(directory, 'data'),
+            dataInliningRowLimit: 0,
+          },
+        },
+      });
+
+      try {
+        await db.execute(sql`create table events (id integer)`);
+        for (const id of [1, 2, 3]) {
+          await db.execute(sql`insert into events values (${id})`);
+        }
+        const countFiles = async () => {
+          const [{ files }] = await db.execute<{ files: number }>(
+            sql`select count(*)::int as files from ducklake_list_files('lake', 'events')`
+          );
+          return files;
+        };
+        const day = 24 * 60 * 60 * 1000;
+
+        await db.execute(
+          sql`select * from ${duckLakeMergeAdjacentFiles('lake', {
+            table: 'events',
+            olderThan: new Date(Date.now() - day),
+          })}`
+        );
+        expect(await countFiles()).toBe(3);
+
+        await db.execute(
+          sql`select * from ${duckLakeMergeAdjacentFiles('lake', {
+            table: 'events',
+            newerThan: new Date(Date.now() - day),
+            olderThan: new Date(Date.now() + day),
+          })}`
+        );
+        expect(await countFiles()).toBe(1);
+      } finally {
+        await db.close();
+      }
+    }
+  );
+
+  test('ducklake_table_changes reads row changes between snapshots', async () => {
+    const db = await drizzle(':memory:', {
+      ducklake: {
+        catalog: join(directory, 'meta.ducklake'),
+        alias: 'lake',
+        attachOptions: { dataPath: join(directory, 'data') },
+      },
+    });
+
+    try {
+      await db.execute(sql`create table events (id integer, label varchar)`);
+      await db.execute(sql`insert into events values (1, 'a'), (2, 'b')`);
+      await db.execute(sql`update events set label = 'c' where id = 2`);
+      const [{ snapshot }] = await db.execute<{ snapshot: number }>(
+        sql`select max(snapshot_id)::int as snapshot from ducklake_snapshots('lake')`
+      );
+
+      const changes = await db.execute<{
+        change_type: string;
+        id: number;
+        label: string;
+      }>(
+        sql`select change_type, id, label from ${motherDuckTableFunction(
+          'ducklake_table_changes',
+          ['lake', 'main', 'events', 0, snapshot]
+        )} order by snapshot_id, id, change_type`
+      );
+      expect(changes).toEqual([
+        { change_type: 'insert', id: 1, label: 'a' },
+        { change_type: 'insert', id: 2, label: 'b' },
+        { change_type: 'update_postimage', id: 2, label: 'c' },
+        { change_type: 'update_preimage', id: 2, label: 'b' },
+      ]);
     } finally {
       await db.close();
     }
