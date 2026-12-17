@@ -18,7 +18,13 @@ Coding agents can read the [API guide and examples]({{ '/llms.txt' | relative_ur
 
 ## Choose your Drizzle version
 
-Version 3 is a release candidate published under the `next` tag and requires drizzle-orm 1.x. Version 2.6 remains the `latest` release and works with drizzle-orm 0.40.1 to 0.45. Version 2 source and documentation are on the [`2.x` branch](https://github.com/leonardovida/drizzle-duckdb/tree/2.x). See [Upgrading to v3]({{ '/reference/upgrading-to-v3' | relative_url }}) before changing major versions.
+Both release lines are public on npm. The default install selects [stable v2](https://github.com/leonardovida/drizzle-duckdb/tree/2.x) for Drizzle ORM 0.40.1 through 0.45.
+
+```bash
+bun add @duckdbfan/drizzle-duckdb drizzle-orm @duckdb/node-api
+```
+
+This site documents v3, the public release candidate for Drizzle ORM 1.0. Use the `next` tag for the adapter and `rc` for Drizzle ORM. See [Upgrading to v3]({{ '/reference/upgrading-to-v3' | relative_url }}) before changing major versions.
 
 ## Install
 
