@@ -85,11 +85,12 @@ and check that the GitHub prerelease flag matches its line.
 
 Creating a GitHub release from an existing tag also triggers publication.
 
-After the primary package is available, publish the same version under
-`@leonardovida-md/drizzle-neo-duckdb` with the **Publish legacy package**
-workflow. Select `2.x` for `latest` or `main` for `next`. Check the version
-on that branch against the release and skip versions already on npm.
+After the stable release is available, publish the same version under
+`@leonardovida-md/drizzle-neo-duckdb`. Check that `2.x` still matches the
+release and skip versions already on npm. Run
+`gh workflow run publish-legacy.yml --ref 2.x` for npm `latest`.
 Verify both installations and include both package names in the release notes.
+For v3 candidates, follow the [separate workflow on main](https://github.com/leonardovida/drizzle-duckdb/blob/main/.github/workflows/publish-legacy.yml).
 
 The publish workflow checks that the tag equals `v` plus the `package.json`
 version and skips versions that are already on npm. Versions with a
