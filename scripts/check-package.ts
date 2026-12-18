@@ -16,6 +16,7 @@ try {
     })
   ) as { filename: string }[];
   const manifest = JSON.parse(await readFile('package.json', 'utf8')) as {
+    name: string;
     devDependencies: Record<string, string>;
   };
   await writeFile(
@@ -24,7 +25,7 @@ try {
       private: true,
       type: 'module',
       dependencies: {
-        '@duckdbfan/drizzle-duckdb': `file:${path.join(directory, packed[0]!.filename)}`,
+        [manifest.name]: `file:${path.join(directory, packed[0]!.filename)}`,
         '@duckdb/node-api':
           process.env.CONSUMER_DUCKDB_VERSION ??
           manifest.devDependencies['@duckdb/node-api'],
@@ -39,8 +40,8 @@ try {
     stdio: 'inherit',
     timeout: 90_000,
   });
-  const consumer = `import { drizzle } from '@duckdbfan/drizzle-duckdb';
-import { duckDbList, duckDbTimestamp } from '@duckdbfan/drizzle-duckdb/helpers';
+  const consumer = `import { drizzle } from '${manifest.name}';
+import { duckDbList, duckDbTimestamp } from '${manifest.name}/helpers';
 import { sql } from 'drizzle-orm';
 import { integer, pgTable } from 'drizzle-orm/pg-core';
 const table = pgTable('consumer_items', { id: integer('id'), values: duckDbList<number>('items', 'INTEGER'), createdAt: duckDbTimestamp('created_at') });
@@ -66,13 +67,18 @@ try {
   execFileSync('node', ['consumer.mjs'], { cwd: directory, stdio: 'inherit' });
   // Exercise the examples exactly as a user or coding agent finds them,
   // including subpath resolution and dependencies from the installed tarball.
-  const packageDir = path.join(
-    directory,
-    'node_modules/@duckdbfan/drizzle-duckdb'
+  const packageDir = path.join(directory, 'node_modules', manifest.name);
+  const cliHelp = execFileSync(
+    'node',
+    [path.join(packageDir, 'dist/duckdb-introspect.mjs'), '--help'],
+    { cwd: directory, encoding: 'utf8' }
   );
+  if (!cliHelp.includes(`${manifest.name}/helpers`)) {
+    throw new Error('CLI help names a different package for generated imports');
+  }
   const context = execFileSync(
     'node',
-    ['-p', "require.resolve('@duckdbfan/drizzle-duckdb/llms.txt')"],
+    ['-p', `require.resolve('${manifest.name}/llms.txt')`],
     { cwd: directory, encoding: 'utf8' }
   ).trim();
   const examples = [context, path.join(packageDir, 'README.md')];

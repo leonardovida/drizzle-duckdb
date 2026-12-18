@@ -27,7 +27,8 @@ jobs:
       - run: bun run typecheck
       - run: CI=1 bun run test
       - run: bun run build
-      - run: npm pack --dry-run
+      - name: Test the installed legacy package and its quick starts
+        run: bun run check:package
       - name: Publish legacy package
         # A prerelease version such as 3.0.0-rc.1 must not become `latest`.
         run: |
