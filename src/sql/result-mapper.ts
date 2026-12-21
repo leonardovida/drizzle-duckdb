@@ -620,6 +620,47 @@ function assignResultPath(
   assignOwnProperty(node, path[path.length - 1] as string, value);
 }
 
+type MapperPlanEntry = { path: string[]; map: (value: unknown) => unknown };
+
+/**
+ * Assign the values of a row to their nested paths. Joined selects nest one
+ * level, so the first column of each object is known up front and creates it.
+ * Deeper paths and `__proto__` keys take the general route.
+ */
+function compileNestedAssignment(
+  plan: readonly MapperPlanEntry[]
+): (result: ResultRow, row: unknown[]) => void {
+  if (
+    plan.some(({ path }) => path.length > 2 || path.includes('__proto__')) ||
+    plan.some(({ path }) => path.length === 0)
+  ) {
+    return (result, row) => {
+      for (let index = 0; index < plan.length; index += 1) {
+        const { path, map } = plan[index]!;
+        assignResultPath(result, path, map(row[index]));
+      }
+    };
+  }
+  const seen = new Set<string>();
+  const steps = plan.map(({ path: [key, leaf], map }) => {
+    const first = !seen.has(key!);
+    seen.add(key!);
+    return { key: key!, leaf, first, map };
+  });
+  return (result, row) => {
+    for (let index = 0; index < steps.length; index += 1) {
+      const { key, leaf, first, map } = steps[index]!;
+      const value = map(row[index]);
+      if (leaf === undefined) {
+        result[key] = value;
+      } else {
+        const node = first ? (result[key] = {}) : result[key];
+        (node as ResultRow)[leaf] = value;
+      }
+    }
+  };
+}
+
 /**
  * Resolve stable field metadata once, before mapping any result rows.
  * `nullableObjectPaths` lists the top-level keys that become null when every
@@ -670,13 +711,10 @@ export function compileResultMapper<TResult>(
     };
   }
 
+  const assignRow = compileNestedAssignment(plan);
   return (row) => {
     const result: ResultRow = {};
-    for (let index = 0; index < plan.length; index += 1) {
-      const { path, map } = plan[index]!;
-      const value = map(row[index]);
-      assignResultPath(result, path, value);
-    }
+    assignRow(result, row);
     for (const [key, leaves] of nullifyTargets) {
       const nested = result[key] as ResultRow;
       let allNull = true;

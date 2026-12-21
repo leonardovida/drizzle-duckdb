@@ -27,7 +27,7 @@ import { drizzle } from '@duckdbfan/drizzle-duckdb';
 const db = await drizzle({
   connection: {
     path: 'md:',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
 });
 
@@ -47,7 +47,7 @@ import { DuckDBInstance } from '@duckdb/node-api';
 import { drizzle } from '@duckdbfan/drizzle-duckdb';
 
 const instance = await DuckDBInstance.create('md:', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
+  motherduck_token: process.env.MOTHERDUCK_TOKEN!,
 });
 const connection = await instance.connect();
 const db = drizzle(connection);
@@ -94,7 +94,7 @@ By default the MotherDuck extension sets no overall deadline for opening a conne
 const db = await drizzle({
   connection: {
     path: 'md:?connection_timeout=30s',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
 });
 ```
@@ -107,7 +107,7 @@ By default, connecting to `md:` opens your default MotherDuck database. To conne
 
 ```typescript
 const instance = await DuckDBInstance.create('md:my_database', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
+  motherduck_token: process.env.MOTHERDUCK_TOKEN!,
 });
 ```
 
@@ -119,7 +119,7 @@ import { sql } from 'drizzle-orm';
 const db = await drizzle({
   connection: {
     path: 'md:my_database?attach_mode=single',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
 });
 
@@ -149,7 +149,7 @@ import { drizzle } from '@duckdbfan/drizzle-duckdb';
 import { sql } from 'drizzle-orm';
 
 const instance = await DuckDBInstance.create('md:', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
+  motherduck_token: process.env.MOTHERDUCK_TOKEN!,
 });
 const connection = await instance.connect();
 const db = drizzle(connection);
@@ -416,7 +416,7 @@ import { sql } from 'drizzle-orm';
 
 async function getAnalytics() {
   const instance = await DuckDBInstance.create('md:', {
-    motherduck_token: process.env.MOTHERDUCK_TOKEN,
+    motherduck_token: process.env.MOTHERDUCK_TOKEN!,
   });
   const connection = await instance.connect();
   const db = drizzle(connection);

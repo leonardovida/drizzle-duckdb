@@ -161,7 +161,8 @@ export async function GET() {
 
 export async function POST(request: Request) {
   const db = await getDb();
-  const body = await request.json();
+  // Validate the body in a real app, for example with a schema library
+  const body = (await request.json()) as { name: string; email: string };
 
   const newUser = await db
     .insert(users)

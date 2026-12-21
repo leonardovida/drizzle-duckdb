@@ -36,9 +36,9 @@ For batches of at least 512 rows, the driver can group compatible values into Du
 
 Nulls work on this path. If a value needs a cast or a database default, DuckDB handles the current chunk and the rest of the batch through row appends. Out-of-range integers still raise conversion errors. To compare numeric and mixed-width integer loads, run `bun run perf:run -- test/perf/append.bench.ts`.
 
-- Row objects use the same keys as `db.insert()`. Missing keys take the column default, including `$defaultFn()` values.
+- Row objects use the same keys as `db.insert()`. Missing keys take the column default, including `$defaultFn()` values. A database default must be constant. For `nextval()` or random defaults, set the value in every row or use `insert()`.
 - There is no `RETURNING` and no `ON CONFLICT`. Use `db.insert()` for those.
-- Use `insert()` for `duckDbStruct`, `duckDbVariant`, `duckDbUnion`, empty lists and lists or maps that hold objects or Buffers. The appender cannot evaluate their SQL expressions.
+- Use `insert()` for `duckDbStruct`, `duckDbVariant`, `duckDbUnion` and lists or maps that hold objects or Buffers. The appender cannot evaluate their SQL expressions.
 - Tables with generated columns are not supported.
 - It needs an `@duckdb/node-api` connection or pool. pg_duckdb clients throw.
 - Outside a transaction, a failure can leave earlier rows of the batch in the table. For all or nothing, use `db.transaction((tx) => tx.appendRows(table, rows))`.
@@ -103,6 +103,19 @@ Run `bun run perf:run -- test/perf/paired.bench.ts -t concurrency` to compare ei
 For queries returning many rows, process each batch before asking for the next one. Saving all the batches in an array keeps the entire result in memory. A smaller `rowsPerChunk` limits the size of each batch your code receives. DuckDB may still fetch a larger native chunk. On pg_duckdb, the client materializes the query before the driver splits the result.
 
 ### Batch Streaming
+
+Stream a query builder to get typed, decoded rows:
+
+```typescript
+const query = db.select().from(invoices).orderBy(invoices.id);
+for await (const rows of db.executeBatches(query, { rowsPerChunk: 10_000 })) {
+  for (const row of rows) {
+    processInvoice(row.id, row.amount);
+  }
+}
+```
+
+With raw SQL, pass the row type:
 
 ```typescript
 import { sql } from 'drizzle-orm';

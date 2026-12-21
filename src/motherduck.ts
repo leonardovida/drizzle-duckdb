@@ -1104,21 +1104,32 @@ export function motherDuckTableFunction(
   )})`;
 }
 
+/** Read Avro files. Accepts a path, a glob or a list of paths. */
 export const motherDuckReadAvro = (
   path: string | readonly string[] | SQLWrapper,
   options?: MotherDuckTableFunctionOptions
 ) => motherDuckTableFunction('read_avro', [path], options);
 
+/**
+ * Read Parquet files as a table source. The path is bound as a parameter. It
+ * works on any DuckDB connection. Only `mdRun` needs MotherDuck. Also exported
+ * as `readParquet`.
+ *
+ * @example
+ * await db.execute(sql`select count(*) from ${motherDuckReadParquet('./events/*.parquet')}`);
+ */
 export const motherDuckReadParquet = (
   path: MotherDuckSqlArgument,
   options?: MotherDuckTableFunctionOptions
 ) => motherDuckTableFunction('read_parquet', [path], options);
 
+/** Read CSV files with type detection. Also exported as `readCsv`. */
 export const motherDuckReadCsvAuto = (
   path: MotherDuckSqlArgument,
   options?: MotherDuckTableFunctionOptions
 ) => motherDuckTableFunction('read_csv_auto', [path], options);
 
+/** Read JSON files with type detection. Also exported as `readJson`. */
 export const motherDuckReadJsonAuto = (
   path: MotherDuckSqlArgument,
   options?: MotherDuckTableFunctionOptions

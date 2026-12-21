@@ -22,6 +22,7 @@ import type {
 import type { AnyRelations, EmptyRelations } from 'drizzle-orm/relations';
 import {
   fillPlaceholders,
+  isSQLWrapper,
   type Query,
   SQL,
   sql,
@@ -51,8 +52,10 @@ import {
   executeOnClient,
   prepareParams,
   type DateParamType,
+  type ExecuteArraysResult,
   type ExecuteBatchesRawChunk,
   type ExecuteInBatchesOptions,
+  type StreamBatchesOptions,
 } from './client.ts';
 import { isNodeApiConnection, isPool } from './client.ts';
 import {
@@ -367,6 +370,11 @@ function inlineSqlParams(
 
 type QueryMode = 'arrays' | 'objects' | 'raw';
 
+type RowsMapper = (rows: unknown[]) => unknown;
+
+/** A query builder that resolves to rows, such as `db.select().from(t)`. */
+export type TypedRowsQuery<TRow> = SQLWrapper & PromiseLike<TRow[]>;
+
 interface DuckDBPreparedQueryOptions {
   rejectStringArrayLiterals: boolean;
   warnOnStringArrayLiteral?: (sql: string) => void;
@@ -387,7 +395,7 @@ export class DuckDBPreparedQuery<
     private dialect: DuckDBDialect,
     query: Query,
     private queryMode: QueryMode,
-    private rowsMapper: ((rows: unknown[]) => unknown) | undefined,
+    private rowsMapper: RowsMapper | undefined,
     logger: Logger,
     private duckOptions: DuckDBPreparedQueryOptions,
     _queryMetadata?: unknown,
@@ -424,6 +432,14 @@ export class DuckDBPreparedQuery<
       this.duckOptions.onStatementError?.(error);
       throw error;
     }
+  }
+
+  /** @internal The query and its row mapper, when its rows are decoded. */
+  decodedRows(): { query: Query; mapRows: RowsMapper } | undefined {
+    const mapRows = this.rowsMapper;
+    return mapRows && this.queryMode === 'arrays' && mapperFieldsOf(mapRows)
+      ? { query: this.query, mapRows }
+      : undefined;
   }
 
   private async executeQuery(
@@ -753,16 +769,60 @@ export class DuckDBSession<
     return error;
   }
 
-  private prepareQueryExecution(query: SQL): {
+  /**
+   * The query and row mapper of a query builder, or undefined for raw SQL
+   * and builders without decoded rows.
+   */
+  private decodedQuery(
+    query: SQLWrapper | string
+  ): { query: Query; mapRows: RowsMapper } | undefined {
+    const builder = query as { _prepare?: () => unknown };
+    if (typeof query === 'string' || typeof builder._prepare !== 'function') {
+      return undefined;
+    }
+    const prepared = builder._prepare();
+    return prepared instanceof DuckDBPreparedQuery
+      ? prepared.decodedRows()
+      : undefined;
+  }
+
+  private streamDecoded(
+    { query, mapRows }: { query: Query; mapRows: RowsMapper },
+    options: ExecuteInBatchesOptions
+  ): AsyncGenerator<unknown[], void, void> {
+    const decimalMode = options.decimalMode ?? this.options.decimalMode;
+    // numeric() columns decode from exact text, as in an awaited select.
+    const streamOptions: StreamBatchesOptions = {
+      ...options,
+      exactDecimals: true,
+    };
+    const batches = this.executeBatchesRaw(query, streamOptions);
+    const fields = mapperFieldsOf(mapRows) ?? [];
+    return (async function* () {
+      for await (const batch of batches) {
+        const { rows, exactDecimalColumns } = batch as ExecuteArraysResult;
+        if (exactDecimalColumns && decimalMode !== 'string') {
+          restoreNonNumericDecimals(rows, fields, exactDecimalColumns);
+        }
+        const mapped = mapRows(rows);
+        yield Array.isArray(mapped) ? mapped : [mapped];
+      }
+    })();
+  }
+
+  private prepareQueryExecution(query: SQLWrapper | Query | string): {
     sql: string;
     params: unknown[];
   } {
-    const builtQuery = this.dialect.sqlToQuery(query);
+    if (typeof query === 'string') query = sql.raw(query);
+    const builtQuery = isSQLWrapper(query)
+      ? this.dialect.sqlToQuery(query.getSQL())
+      : query;
     const kinds = paramKindsOf(builtQuery);
     const params = prepareQueryParams({
       logger: this.logger,
       queryString: builtQuery.sql,
-      params: bindEmptyArrays(builtQuery.params, kinds),
+      params: bindEmptyArrays(fillPlaceholders(builtQuery.params, {}), kinds),
       rejectStringArrayLiterals: this.rejectStringArrayLiterals,
       warnOnStringArrayLiteral: this.warnOnStringArrayLiteral,
       scalarParamIndexes: kinds?.scalars,
@@ -818,10 +878,20 @@ export class DuckDBSession<
     })();
   }
 
+  executeBatches<TRow>(
+    query: TypedRowsQuery<TRow>,
+    options?: ExecuteInBatchesOptions
+  ): AsyncGenerator<TRow[], void, void>;
   executeBatches<T extends RowData = RowData>(
-    query: SQL,
+    query: SQLWrapper | string,
+    options?: ExecuteInBatchesOptions
+  ): AsyncGenerator<GenericRowData<T>[], void, void>;
+  executeBatches(
+    query: SQLWrapper | string,
     options: ExecuteInBatchesOptions = {}
-  ): AsyncGenerator<GenericRowData<T>[], void, void> {
+  ): AsyncGenerator<unknown[], void, void> {
+    const decoded = this.decodedQuery(query);
+    if (decoded) return this.streamDecoded(decoded, options);
     const { sql: queryString, params } = this.prepareQueryExecution(query);
 
     return this.trackStreamFailures(
@@ -832,11 +902,11 @@ export class DuckDBSession<
           ...options,
         })
       )
-    ) as AsyncGenerator<GenericRowData<T>[], void, void>;
+    );
   }
 
   executeBatchesRaw(
-    query: SQL,
+    query: SQLWrapper | Query | string,
     options: ExecuteInBatchesOptions = {}
   ): AsyncGenerator<ExecuteBatchesRawChunk, void, void> {
     const { sql: queryString, params } = this.prepareQueryExecution(query);
@@ -851,7 +921,7 @@ export class DuckDBSession<
     );
   }
 
-  async executeArrow(query: SQL): Promise<unknown> {
+  async executeArrow(query: SQLWrapper | string): Promise<unknown> {
     const { sql: queryString, params } = this.prepareQueryExecution(query);
     if (this.waitsForTransactions()) {
       await waitForOpenTransaction(this.client);
@@ -875,6 +945,11 @@ export class DuckDBSession<
     table: PgTable,
     rows: readonly Record<string, unknown>[]
   ): Promise<number> {
+    if (!Array.isArray(rows)) {
+      throw new TypeError(
+        'appendRows() takes an array of rows. Wrap a single row in [].'
+      );
+    }
     if (rows.length === 0) {
       return 0;
     }
@@ -1045,21 +1120,32 @@ export class DuckDBTransaction<
     assertNoTransactionConfig(config);
   }
 
+  /** Stream a query inside this transaction. See `db.executeBatches()`. */
+  executeBatches<TRow>(
+    query: TypedRowsQuery<TRow>,
+    options?: ExecuteInBatchesOptions
+  ): AsyncGenerator<TRow[], void, void>;
   executeBatches<T extends RowData = RowData>(
-    query: SQL,
+    query: SQLWrapper | string,
+    options?: ExecuteInBatchesOptions
+  ): AsyncGenerator<GenericRowData<T>[], void, void>;
+  executeBatches(
+    query: SQLWrapper | string,
     options: ExecuteInBatchesOptions = {}
-  ): AsyncGenerator<GenericRowData<T>[], void, void> {
-    return this.getInternals().session.executeBatches<T>(query, options);
+  ): AsyncGenerator<unknown[], void, void> {
+    return this.getInternals().session.executeBatches(query, options);
   }
 
+  /** Stream positional rows. See `db.executeBatchesRaw()`. */
   executeBatchesRaw(
-    query: SQL,
+    query: SQLWrapper | string,
     options: ExecuteInBatchesOptions = {}
   ): AsyncGenerator<ExecuteBatchesRawChunk, void, void> {
     return this.getInternals().session.executeBatchesRaw(query, options);
   }
 
-  executeArrow(query: SQL): Promise<unknown> {
+  /** Read a result as columns. See `db.executeArrow()`. */
+  executeArrow(query: SQLWrapper | string): Promise<unknown> {
     return this.getInternals().session.executeArrow(query);
   }
 

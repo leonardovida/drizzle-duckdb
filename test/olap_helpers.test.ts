@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DuckDBInstance, version as duckDbVersion } from '@duckdb/node-api';
 import type { DuckDBConnection } from '@duckdb/node-api';
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import {
   integer,
   numeric,
@@ -11,10 +11,18 @@ import {
   text,
   timestamp,
 } from 'drizzle-orm/pg-core';
-import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  expect,
+  expectTypeOf,
+  test,
+} from 'vitest';
 import {
   anyValue,
   avgN,
+  countN,
   denseRank,
   drizzle,
   lag,
@@ -655,4 +663,39 @@ test('anyValue decodes like the column it wraps', async () => {
     seenAt: '2024-01-02 03:04:05.000',
     doubled: 2,
   });
+});
+
+test('named group keys set the result keys and type the rows', async () => {
+  await db.insert(sales).values([
+    { region: 'west', product: 'widget', qty: 2 },
+    { region: 'west', product: 'gadget', qty: 3 },
+    { region: 'east', product: 'widget', qty: 1 },
+  ]);
+
+  const rows = await olap(db)
+    .from(sales)
+    .groupBy({ region: sales.region })
+    .selectNonAggregates({ sample: sales.product }, { anyValue: true })
+    .measures({ units: sumN(sales.qty), sales: countN() })
+    .orderBy(sales.region)
+    .run();
+
+  expectTypeOf(rows).toEqualTypeOf<
+    { region: string; sample: string; units: number; sales: number }[]
+  >();
+  expect(rows).toEqual([
+    { region: 'east', sample: 'widget', units: 1, sales: 1 },
+    { region: 'west', sample: expect.any(String), units: 5, sales: 2 },
+  ]);
+  expectTypeOf(anyValue(sales.qty)).toEqualTypeOf<SQL<number>>();
+});
+
+test('groupBy({}) is rejected like a missing groupBy()', () => {
+  expect(() =>
+    olap(db)
+      .from(sales)
+      .groupBy({})
+      .measures({ units: sumN(sales.qty) })
+      .build()
+  ).toThrow('olap: .groupBy() is required');
 });

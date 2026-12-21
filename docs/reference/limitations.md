@@ -135,10 +135,9 @@ All query results are fully materialized in memory by default.
 Use `db.executeBatches()` to process rows in chunks without holding the entire result set:
 
 ```typescript
-for await (const chunk of db.executeBatches(
-  sql`select * from ${users} order by ${users.id}`,
-  { rowsPerChunk: 50_000 } // default: 100_000
-)) {
+const query = db.select().from(users).orderBy(users.id);
+// rowsPerChunk defaults to 100_000
+for await (const chunk of db.executeBatches(query, { rowsPerChunk: 50_000 })) {
   // handle each chunk of rows
 }
 ```
@@ -417,14 +416,14 @@ A JavaScript array written directly into a `sql` template, as in ``sql`${[1, 2]}
 
 Some column types use SQL literals or plain string binding rather than native DuckDB values:
 
-- **`duckDbStruct`**: uses `struct_pack(...)` SQL literals to handle nested arrays correctly (empty arrays need type hints that native binding doesn't provide)
+- **`duckDbStruct`**: uses `struct_pack(...)` SQL literals so nested values take the declared field types. Fields missing from the value are stored as `NULL`
 - **`duckDbDate`, `duckDbTime`, `duckDbInterval`**: bind the value you pass without conversion, and DuckDB casts it to the column type
 
 The following column types use native DuckDB value bindings:
 
-- **`duckDbList`**: uses `DuckDBListValue` for native array binding. Empty lists, lists of structs or `Buffer` values, and lists whose inner lists are all empty are sent as typed literals such as `[]::VARCHAR[]`
+- **`duckDbList`**: uses `DuckDBListValue` for native array binding. Empty lists bind natively too. Lists of structs or `Buffer` values are sent as typed literals
 - **`duckDbArray`**: uses `DuckDBArrayValue` for native array binding. The same values as for `duckDbList` are sent as typed literals
-- **`duckDbMap`**: uses `DuckDBMapValue` for native map binding. Empty maps, and maps with struct, `Buffer` or empty list values, use a `map(...)` SQL literal
+- **`duckDbMap`**: uses `DuckDBMapValue` for native map binding. Empty maps, and maps with struct or `Buffer` values, use a `map(...)` SQL literal
 - **`duckDbBlob`**: uses `DuckDBBlobValue` for native binary binding
 - **`duckDbJson`**: uses native string binding with delayed `JSON.stringify()`
 

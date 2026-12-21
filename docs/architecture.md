@@ -36,6 +36,7 @@ A short map of the source tree for contributors.
 - `src/olap.ts`: numeric aggregates, window helpers, Lance search helpers and the `olap()` builder.
 - `src/motherduck.ts`: MotherDuck table function and session identity helpers.
 - `src/jev.ts` and `src/prompt.ts`: MotherDuck `prompt_jev` and `prompt` builders. Both inline settings as constants through `src/sql-constants.ts`.
+- `src/file-readers.ts`: exports the file scan helpers of `src/motherduck.ts` as `readParquet`, `readCsv`, `readJson` and `readAvro`.
 - `src/ducklake.ts`: DuckLake attach, pool setup and the compaction helper.
 - `src/sql/ast-transformer.ts` loads the PostgreSQL grammar of `node-sql-parser` on the first structural rewrite. When only first-dimension array bounds need rewriting, `src/sql/array-bounds-text.ts` replaces the calls in place. Structural rewrites use the visitors in `src/sql/visitors/` for bounds, join qualification, `generate_series` aliases and `WITH` clauses in set operations. The driver checks that the printed SQL preserves literals, parameters and quoted identifiers. Native array operators pass through unchanged.
 - `src/sql/result-mapper.ts`: maps result rows into Drizzle's nested selection shape.
