@@ -485,7 +485,8 @@ function inferItemsType(
     if (!itemType) return undefined;
     inferred = inferred ? unifyTypes(inferred, itemType) : itemType;
   }
-  if (!inferred) return declared;
+  // An empty list binds as NULL[], which DuckDB casts to any list type.
+  if (!inferred) return declared ?? SQLNULL;
   return declared ? resolveDeclaredType(declared, inferred) : inferred;
 }
 

@@ -277,7 +277,7 @@ const config = pgTable('config', {
 
 `valueType` and `keyType` accept any DuckDB type string. Common names autocomplete.
 
-Empty maps, and maps whose values include structs, `Buffer` values or empty lists, are sent as `map(...)` SQL literals typed from `valueType`. Other maps bind as native parameters.
+Empty maps, and maps whose values include structs or `Buffer` values, are sent as `map(...)` SQL literals typed from `valueType`. Other maps bind as native parameters.
 
 **Usage:**
 

@@ -32,15 +32,19 @@ class DuckDBDatabase<
     table: TTable,
     rows: readonly InferInsertModel<TTable>[]
   ): Promise<number>;
+  executeBatches<TRow>(
+    query: TypedRowsQuery<TRow>, // a query builder
+    options?: ExecuteInBatchesOptions
+  ): AsyncGenerator<TRow[]>;
   executeBatches<T>(
-    query: SQL,
-    options?: { rowsPerChunk?: number }
+    query: SQLWrapper | string,
+    options?: ExecuteInBatchesOptions
   ): AsyncGenerator<T[]>;
   executeBatchesRaw(
-    query: SQL,
-    options?: { rowsPerChunk?: number }
+    query: SQLWrapper | string,
+    options?: ExecuteInBatchesOptions
   ): AsyncGenerator<{ columns: string[]; rows: unknown[][] }>;
-  executeArrow(query: SQL): Promise<unknown>;
+  executeArrow(query: SQLWrapper | string): Promise<unknown>;
   close(): Promise<void>;
 
   readonly $client: DuckDBClientLike; // connection or pool
@@ -120,14 +124,16 @@ await db.transaction((tx) => tx.appendRows(usersTable, rows));
 
 | Behavior                  | `insert()`          | `appendRows()`                                |
 | ------------------------- | ------------------- | --------------------------------------------- |
-| Missing keys              | Column default      | Column default                                |
+| Missing keys              | Column default      | Constant column default                       |
 | `RETURNING`               | Yes                 | No                                            |
 | `ON CONFLICT`             | Yes                 | No                                            |
 | SQL values                | Yes                 | No. Throws and names the column               |
-| Struct, union and variant | Yes                 | No. Also empty lists and lists of objects     |
+| Struct, union and variant | Yes                 | No. Also lists and maps of objects or Buffers |
 | Generated columns         | Yes                 | No                                            |
 | On failure                | Nothing is inserted | Earlier rows may remain outside a transaction |
 | pg_duckdb clients         | Yes                 | No                                            |
+
+The appender cannot evaluate a default that is not constant, such as `nextval('...')` or a random value. If a row leaves such a column out, `appendRows()` throws and names the column. Set it in every row, use `$defaultFn()` in the table definition, or use `insert()`.
 
 ### update()
 
@@ -237,22 +243,32 @@ The transaction object `tx` also has `appendRows()`, `executeBatches()`, `execut
 
 ### executeBatches()
 
-Stream a query in chunks of row objects instead of materializing the whole result. `rowsPerChunk` defaults to 100,000. On a pool, one connection is held until the generator finishes.
+Stream a query in batches instead of materializing the whole result. `rowsPerChunk` defaults to 100,000. On a pool, one connection is held until the generator finishes.
 
-While the stream is open, its connection cannot run other queries. DuckDB would close the open result, so on a single connection or inside a transaction any other query throws `This connection is streaming a result from executeBatches()` until the loop finishes or breaks. On a pool outside a transaction, other queries run on other connections.
+Pass a query builder to get the same typed and decoded rows as awaiting it:
 
 ```typescript
-for await (const chunk of db.executeBatches<{ id: number }>(
-  sql`select id from ${ordersTable} order by id`,
-  { rowsPerChunk: 50_000 }
-)) {
-  console.log(chunk.length);
+const query = db.select().from(ordersTable).orderBy(ordersTable.id);
+for await (const rows of db.executeBatches(query, { rowsPerChunk: 50_000 })) {
+  console.log(rows.length, rows[0].id);
 }
 ```
 
+Relational queries such as `db.query.orders.findMany()` work too. A `sql` template or a string yields undecoded rows, as `execute()` does. Pass the row type yourself:
+
+```typescript
+for await (const rows of db.executeBatches<{ id: number }>(
+  sql`select id from ${ordersTable} order by id`
+)) {
+  console.log(rows.length);
+}
+```
+
+While the stream is open, its connection cannot run other queries. DuckDB would close the open result, so on a single connection or inside a transaction any other query throws `This connection is streaming a result from executeBatches()` until the loop finishes or breaks. On a pool outside a transaction, other queries run on other connections.
+
 ### executeBatchesRaw()
 
-Same as `executeBatches()`, but each chunk is `{ columns, rows }` with rows as arrays. This skips building one object per row.
+Each batch is `{ columns, rows }` with rows as undecoded arrays. This skips building one object per row. It accepts a query builder, a `sql` template or a string.
 
 ```typescript
 for await (const { columns, rows } of db.executeBatchesRaw(

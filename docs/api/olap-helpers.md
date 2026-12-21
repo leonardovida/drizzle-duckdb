@@ -26,6 +26,8 @@ await db
   .from(orders);
 ```
 
+Without rows, or when every value is `NULL`, `sumN()`, `avgN()` and `sumDistinctN()` return `null` at runtime, as SQL does, although their type is `number`. Use ``sql<number>`coalesce(${sumN(orders.total)}, 0)`.mapWith(Number)`` when a query can match no rows.
+
 ## Percentiles and median
 
 ```typescript
@@ -82,6 +84,26 @@ await db
 ```
 
 `anyValue()` decodes its result the way its argument decodes. A column keeps its mode, so `anyValue()` of a `numeric()` column returns the exact string and `anyValue()` of a string-mode timestamp returns a string. An aliased field can be passed. Its alias is left out of the SQL, and the selection key names the result.
+
+## Read Parquet, CSV, JSON and Avro files
+
+`readParquet()`, `readCsv()`, `readJson()` and `readAvro()` return a table source for a `sql` template. They work on local DuckDB and on MotherDuck:
+
+```typescript
+import { readCsv, readParquet } from '@duckdbfan/drizzle-duckdb';
+
+const events = await db.execute(sql`
+  select * from ${readParquet('./events/*.parquet')}
+`);
+
+const prices = await db.execute(sql`
+  select * from ${readCsv('./prices.csv', { named: { delim: ';' } })}
+`);
+```
+
+Pass a path, a glob or a list of paths. Paths and the values in `named` are sent as parameters. Option names are DuckDB's own, such as `union_by_name` for Parquet. To place a scan locally or remotely on MotherDuck, see [scan execution overrides](#motherduck-scan-execution-overrides).
+
+The functions are also exported as `motherDuckReadParquet`, `motherDuckReadCsvAuto`, `motherDuckReadJsonAuto` and `motherDuckReadAvro`.
 
 ## MotherDuck Lance search
 
@@ -618,7 +640,7 @@ import { olap, sumN } from '@duckdbfan/drizzle-duckdb';
 
 const query = olap(db)
   .from(orders)
-  .groupBy([orders.region])
+  .groupBy({ region: orders.region })
   .selectNonAggregates(
     { sampleCustomer: orders.customerId },
     { anyValue: true }
@@ -630,4 +652,27 @@ const query = olap(db)
   .orderBy(orders.region);
 
 const rows = await query.run();
+// { region: string; sampleCustomer: ...; units: number; revenue: number }[]
 ```
+
+`groupBy()` takes named keys or an array:
+
+| Form                                 | Result key      | Row type |
+| ------------------------------------ | --------------- | -------- |
+| `groupBy({ region: orders.region })` | `region`        | Inferred |
+| `groupBy([orders.region])`           | `orders.region` | `any`    |
+
+To group by an expression that contains a parameter, alias it. DuckDB treats two parameters as different expressions, so the alias keeps the selected and the grouped expression the same:
+
+```typescript
+const month = sql<Date>`date_trunc(${'month'}, ${orders.createdAt})`.as(
+  'month'
+);
+await olap(db)
+  .from(orders)
+  .groupBy({ month })
+  .measures({ revenue: sumN(orders.total) })
+  .run();
+```
+
+Call `build()` instead of `run()` to get the select query and add `.limit()` or `.having()`. The class behind `olap()` is exported as `OlapBuilder`.

@@ -81,6 +81,7 @@ export {
   type DuckDBValueKind,
 } from './value-wrappers.ts';
 export * from './operators.ts';
+export * from './file-readers.ts';
 export * from './pgduck.ts';
 export * from './motherduck.ts';
 export * from './jev.ts';

@@ -334,7 +334,15 @@ export function buildStructLiteral(
   value: Record<string, unknown>,
   schema?: Record<string, DuckDbTypeName<Primitive>>
 ): SQL {
-  const parts = Object.entries(value).map(([key, val]) => {
+  let entries = Object.entries(value);
+  if (entries.length === 0 && schema) {
+    // DuckDB fills missing fields with NULL but cannot cast a struct that has
+    // no field at all, so {} names the first one.
+    entries = Object.keys(schema)
+      .slice(0, 1)
+      .map((key) => [key, null]);
+  }
+  const parts = entries.map(([key, val]) => {
     const typeHint =
       schema && Object.hasOwn(schema, key) ? schema[key] : undefined;
     // Quote locally so keys are escaped whatever the dialect's escapeName does.
@@ -358,12 +366,12 @@ export function buildMapLiteral(
 
 /**
  * Node API list and map parameters infer their element type from the items,
- * so empty lists, structs and blobs cannot be bound. Those values are sent as
- * SQL literals typed from the declared column type instead.
+ * so structs and blobs in them cannot be bound. Those values are sent as SQL
+ * literals typed from the declared column type instead.
  */
 function needsLiteral(value: unknown): boolean {
   if (Array.isArray(value)) {
-    return value.length === 0 || value.some(needsLiteral);
+    return value.some(needsLiteral);
   }
   return isRecord(value) || value instanceof Uint8Array;
 }

@@ -11,27 +11,54 @@
   rel="stylesheet"
 />
 <script>
+  /* The theme joins lines, so use block comments in this script. */
   document.addEventListener('DOMContentLoaded', () => {
     const pagePath = '{{ page.path | escape }}';
-    if (!pagePath) return;
-
     const heading = document.querySelector('.main-content h1');
-    if (!heading) return;
+    if (!pagePath || !heading) return;
 
-    const container = document.createElement('div');
-    container.className = 'md-raw-link';
-
-    const link = document.createElement('a');
-    link.href =
+    const rawUrl =
       'https://raw.githubusercontent.com/leonardovida/drizzle-duckdb/main/docs/' +
       pagePath;
-    link.target = '_blank';
-    link.rel = 'noopener';
-    link.className = 'btn btn-outline';
-    link.textContent = 'Markdown (raw)';
-    link.title = 'Open the raw markdown for this page';
+    const actions = document.createElement('div');
+    actions.className = 'page-actions';
+    actions.innerHTML = `
+      <button type="button" class="btn">Copy page</button>
+      <a class="btn" target="_blank" rel="noopener">View Markdown</a>
+      <a class="btn" href="{{ '/llms.txt' | relative_url }}">Agent guide</a>
+      <span class="page-actions-status" role="status"></span>
+    `;
+    actions.querySelector('a').href = rawUrl;
+    heading.after(actions);
 
-    container.appendChild(link);
-    heading.insertAdjacentElement('afterend', container);
+    const status = actions.querySelector('[role="status"]');
+    let timer;
+    let lastMessage = '';
+    const report = (message) => {
+      /* VoiceOver skips a message that repeats, so make it differ. */
+      if (message === lastMessage) message += '\u00A0';
+      lastMessage = message;
+      clearTimeout(timer);
+      status.textContent = message;
+      timer = setTimeout(() => (status.textContent = ''), 4000);
+    };
+    const pageMarkdown = async () => {
+      const response = await fetch(rawUrl);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return new Blob([await response.text()], { type: 'text/plain' });
+    };
+
+    actions.querySelector('button').addEventListener('click', async () => {
+      try {
+        /* Safari allows a write after a fetch only when the click handler
+           passes the pending content to the clipboard right away. */
+        await navigator.clipboard.write([
+          new ClipboardItem({ 'text/plain': pageMarkdown() }),
+        ]);
+        report('Copied as Markdown');
+      } catch {
+        report('Copy failed. Open View Markdown instead.');
+      }
+    });
   });
 </script>

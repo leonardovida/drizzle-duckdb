@@ -108,7 +108,7 @@ try {
   });
 } catch (error) {
   // Transaction rolled back automatically
-  console.error('Transaction failed:', error.message);
+  console.error('Transaction failed:', error);
 }
 ```
 
@@ -133,6 +133,7 @@ try {
     }
   });
 } catch (error) {
+  if (!(error instanceof Error)) throw error;
   console.error(error.message); // DuckDB aborted the transaction ...
   console.error(error.cause); // the constraint error
 }

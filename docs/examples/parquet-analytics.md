@@ -26,14 +26,13 @@ access after dependencies are installed.
 
 ## Compose a file scan
 
-`motherDuckReadParquet()` also works with local DuckDB when `mdRun` is omitted.
-It binds paths and named option values as parameters. Pass a path, glob, or a
+`readParquet()` works with local DuckDB and MotherDuck. It binds paths and named option values as parameters. Pass a path, glob, or a
 list of file paths. Do not interpolate paths into `sql.raw()`.
 
 ```typescript
-import { motherDuckReadParquet } from '@duckdbfan/drizzle-duckdb';
+import { readParquet } from '@duckdbfan/drizzle-duckdb';
 
-const source = motherDuckReadParquet(
+const source = readParquet(
   ['exports/first.parquet', 'exports/second.parquet'],
   {
     named: { union_by_name: true, hive_partitioning: true },
@@ -186,7 +185,7 @@ floating-point limits when adding returned numbers.
 The query uses existing scan options and typed subquery fields:
 
 ```typescript
-const source = motherDuckReadParquet(paths, {
+const source = readParquet(paths, {
   named: {
     union_by_name: true,
     hive_partitioning: true,

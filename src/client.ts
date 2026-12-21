@@ -997,7 +997,11 @@ type StreamResultLike = ResultTypeMetadataLike &
     closeSync?: () => void;
   };
 
-type Batch<Row> = { columns: string[]; rows: Row[] };
+type Batch<Row> = {
+  columns: string[];
+  rows: Row[];
+  exactDecimalColumns?: number[];
+};
 type BatchReader<Row> = {
   read: (
     chunks: ResultChunks,
@@ -1023,12 +1027,13 @@ async function* yieldChunkRows<Row>(
   reader: BatchReader<Row>,
   columns: string[],
   preferJson: boolean,
-  exactDecimals = false
+  exactDecimals = false,
+  nestedDecimals = exactDecimals
 ): AsyncGenerator<Row[], void, void> {
   let useJson = preferJson;
   let yieldedRows = false;
   const jsonConverter = exactDecimals
-    ? withExactDecimals(PerColumnValueConverter, true)
+    ? withExactDecimals(PerColumnValueConverter, nestedDecimals)
     : PerColumnValueConverter;
   let jsConverter: DuckDBValueConverter<JS> | undefined;
 
@@ -1055,7 +1060,9 @@ async function* yieldChunkRows<Row>(
     if (rows === undefined) {
       if (!jsConverter) {
         const js = jsConverterFor(chunk);
-        jsConverter = exactDecimals ? withExactDecimals(js, true, js) : js;
+        jsConverter = exactDecimals
+          ? withExactDecimals(js, nestedDecimals, js)
+          : js;
       }
       rows = reader.read(chunks, columns, jsConverter, exactDecimals);
     }
@@ -1358,6 +1365,15 @@ export interface ExecuteInBatchesOptions {
   dateParams?: DateParamType;
 }
 
+/** @internal Options of the driver's own streams. */
+export interface StreamBatchesOptions extends ExecuteInBatchesOptions {
+  /**
+   * Read top-level DECIMAL columns as exact strings and list them in each
+   * batch's `exactDecimalColumns`, as executeArraysOnClient() does.
+   */
+  exactDecimals?: boolean;
+}
+
 export interface ExecuteBatchesRawChunk {
   columns: string[];
   rows: unknown[][];
@@ -1420,7 +1436,7 @@ async function* streamBatches<Row>(
   client: DuckDBClientLike,
   query: string,
   params: unknown[],
-  options: ExecuteInBatchesOptions = {}
+  options: StreamBatchesOptions = {}
 ): AsyncGenerator<Batch<Row>, void, void> {
   yield* withConnectionStream(
     client,
@@ -1456,7 +1472,8 @@ async function* streamBatches<Row>(
           connection,
           result,
           rowsPerChunk,
-          options.decimalMode === 'string'
+          options.decimalMode === 'string',
+          options.exactDecimals
         );
       } finally {
         if (result) {
@@ -1474,9 +1491,13 @@ async function* streamNodeApiResult<Row>(
   connection: DuckDBConnection,
   result: StreamResultLike,
   rowsPerChunk: number,
+  recursiveDecimals = false,
   exactDecimals = false
 ): AsyncGenerator<Batch<Row>, void, void> {
   const columns = resolveResultColumns(result);
+  const exactDecimalColumns = exactDecimals
+    ? findDecimalColumns(result)
+    : undefined;
   const resultFetchChunk =
     typeof result.fetchChunk === 'function'
       ? result.fetchChunk.bind(result)
@@ -1503,12 +1524,26 @@ async function* streamNodeApiResult<Row>(
 
   try {
     if (fetchChunk) {
-      yield* chunkRowStream(
-        yieldChunkRows(fetchChunk, reader, columns, prefersJson, exactDecimals),
+      const batches = chunkRowStream(
+        yieldChunkRows(
+          fetchChunk,
+          reader,
+          columns,
+          prefersJson,
+          recursiveDecimals || exactDecimals,
+          recursiveDecimals
+        ),
         columns,
         rowsPerChunk,
         true
       );
+      if (!exactDecimalColumns?.length) {
+        yield* batches;
+        return;
+      }
+      for await (const batch of batches) {
+        yield { ...batch, exactDecimalColumns };
+      }
       return;
     }
 
@@ -1819,6 +1854,21 @@ function appendCell(
   }
 }
 
+/**
+ * The appender only evaluates constant defaults. The common other case is an
+ * id column that defaults to nextval().
+ */
+function explainAppendDefaultError(error: unknown): unknown {
+  const column =
+    error instanceof Error &&
+    /AppendDefault is not supported for column "(.*)"/.exec(error.message)?.[1];
+  if (!column) return error;
+  return new Error(
+    `appendRows(): column "${column}" was left out, and the appender cannot evaluate its default, such as nextval() or a random value. Set "${column}" in every row, or use db.insert().`,
+    { cause: error }
+  );
+}
+
 function quoteAppendIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
@@ -1977,6 +2027,8 @@ export async function appendRowsOnClient(
         appender.flushSync();
         failed = false;
         return rowCount;
+      } catch (error) {
+        throw explainAppendDefaultError(error);
       } finally {
         try {
           // Closing flushes. After a failure, drop the buffered rows first.
