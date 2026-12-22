@@ -68,7 +68,7 @@ export function parseArgs(argv: string[]): CliOptions {
     const inlineValue = equals > 0 ? token.slice(equals + 1) : undefined;
     // Consumes the value, rejecting a missing value or another flag so
     // `--url --out x.ts` does not open a database named `--out`.
-    const requireValue = (): string => {
+    const requireValue = (allowEmpty = false): string => {
       if (inlineValue !== undefined) {
         if (!inlineValue) {
           throw new CliUsageError(`Missing value for ${arg}`);
@@ -78,6 +78,7 @@ export function parseArgs(argv: string[]): CliOptions {
       const value = argv[i + 1];
       if (
         value === undefined ||
+        (!allowEmpty && !value) ||
         (value.startsWith('-') && !/^-\d/.test(value))
       ) {
         throw new CliUsageError(`Missing value for ${arg}`);
@@ -114,7 +115,8 @@ export function parseArgs(argv: string[]): CliOptions {
       }
       case '--schema':
       case '--schemas': {
-        const schemas = requireValue()
+        // Keep the specific diagnostic for an empty list of schema names.
+        const schemas = requireValue(true)
           .split(',')
           .map((s) => s.trim())
           .filter(Boolean);

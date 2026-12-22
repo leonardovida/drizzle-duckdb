@@ -81,6 +81,7 @@ Everything from Drizzle's PgDatabase, plus:
 - `db.close()`: closes the pool or connection and the instance created by the connection-string forms. It interrupts running queries, waits up to 5 seconds for them to settle, then disconnects. Interrupted and later queries reject with "DuckDB connection is closed..." or "DuckDB connection pool is closed".
 - `db.$client` (connection or pool) and `db.$instance` (DuckDBInstance for connection-string forms).
 - `db.transaction(fn)`: pins one pooled connection for the whole transaction. The second argument (transaction config) is deprecated and ignored with a one-time warning. It will throw in the next major version.
+- Keep transaction handles, prepared queries created on tx, and transaction streams inside the callback. Use tx.transaction() for nested work.
 
 ## DuckDB-Specific Column Types
 
@@ -102,6 +103,7 @@ Import from '@duckdbfan/drizzle-duckdb' (browser-safe copies in '@duckdbfan/driz
 
 ## Parameter Binding
 
+- Native bigint parameters, including list and struct members, must fit a signed 128-bit HUGEINT. For larger unsigned values use a decimal string cast to UHUGEINT or appendRows() with a UHUGEINT column.
 - Integers in the 32-bit range bind as INTEGER, larger integers as BIGINT, integers beyond Number.MAX_SAFE_INTEGER as DOUBLE, other numbers as DOUBLE, and JS bigint as HUGEINT.
 - A bare Date binds as a naive TIMESTAMP holding its UTC time. DuckDB reads it in the session TimeZone when comparing with TIMESTAMPTZ, so ``sql`${tzColumn} >= ${date}` `` is wrong unless the session zone is UTC. With `dateParams: 'timestamptz'` it binds as a TIMESTAMPTZ instant. Typed operators and column values are correct either way. An invalid Date throws "Invalid Date parameter: cannot bind an invalid Date".
 - Buffer and Uint8Array bind as BLOB.

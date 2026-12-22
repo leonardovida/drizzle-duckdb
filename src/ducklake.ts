@@ -232,8 +232,8 @@ export function buildDuckLakeAttachSql(config: DuckLakeConfig): string {
   return buildNormalizedDuckLakeAttachSql(normalizeDuckLakeConfig(config));
 }
 
-function resolveLocalCatalogPath(catalog: string): string {
-  let path = catalog.trim();
+export function resolveLocalCatalogPath(catalog: string): string {
+  let path = stripDuckLakePrefix(catalog);
   if (/^duckdb:/i.test(path)) {
     path = path.slice('duckdb:'.length);
   }

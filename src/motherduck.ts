@@ -1,6 +1,6 @@
 import { sql, type SQLWrapper } from 'drizzle-orm';
-import { pgTable, text } from 'drizzle-orm/pg-core';
 import { isSQLWrapper, type SQL } from 'drizzle-orm/sql/sql';
+import { textParam } from './sql/text-param.ts';
 
 export type MotherDuckAccessTokenRow = {
   token_name: string;
@@ -790,20 +790,13 @@ function motherDuckOptionalMapArg(
   return value === undefined ? undefined : motherDuckMapArg(value);
 }
 
-// Named strings such as Flight names and Python source are always scalar.
-// The column is only a parameter encoder. It keeps the session from treating
-// text such as "{1,2}" as a Postgres array literal.
-const namedText = pgTable('md_parameter', { value: text('value') }).value;
-
 function motherDuckNamedParams(parameters: NamedParameter[]): SQL {
   const chunks: SQL[] = [];
 
   for (const { name, value } of parameters) {
     if (value !== undefined) {
       const arg =
-        typeof value === 'string'
-          ? sql.param(value, namedText)
-          : motherDuckArg(value);
+        typeof value === 'string' ? textParam(value) : motherDuckArg(value);
       chunks.push(sql`${sql.raw(name)} = ${arg}`);
     }
   }
