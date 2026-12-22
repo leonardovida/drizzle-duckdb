@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { integer, pgTable } from 'drizzle-orm/pg-core';
 import { expect, test } from 'vitest';
 import { drizzle, createPgDuckConnectionPool } from '../src/index.ts';
@@ -211,4 +211,48 @@ test('a pending operation settles before commit and the transaction closes to ne
     await transaction;
   }
   expect(calls).toEqual(['BEGIN TRANSACTION;', 'select 1', 'commit']);
+});
+
+test('statements on one connection overlap, and a transaction waits for earlier ones only', async () => {
+  const calls: string[] = [];
+  const gates = new Map<string, () => void>();
+  const db = drizzle({
+    async query(query) {
+      const text = typeof query === 'string' ? query : query.text;
+      calls.push(text);
+      if (text.startsWith('select')) {
+        await new Promise<void>((resolve) => gates.set(text, resolve));
+      }
+      return { rows: [] };
+    },
+  });
+  const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  // execute() is lazy, so then() starts it.
+  const start = (query: SQL) => db.execute(query).then(() => undefined);
+  const first = start(sql`select 1`);
+  const second = start(sql`select 2`);
+  const transaction = db.transaction(async (tx) => {
+    await tx.execute(sql`insert 1`);
+  });
+  const third = start(sql`select 3`);
+  await tick();
+  expect(calls).toEqual(['select 1', 'select 2']);
+
+  gates.get('select 1')!();
+  await tick();
+  expect(calls).toEqual(['select 1', 'select 2']);
+
+  gates.get('select 2')!();
+  await tick();
+  expect(calls).toEqual([
+    'select 1',
+    'select 2',
+    'BEGIN TRANSACTION;',
+    'insert 1',
+    'commit',
+    'select 3',
+  ]);
+  gates.get('select 3')!();
+  await Promise.all([first, second, transaction, third]);
 });
