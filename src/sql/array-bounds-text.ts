@@ -57,14 +57,17 @@ export function commentEnd(query: string, index: number): number {
 
 function skipTrivia(query: string, index: number): number {
   while (index < query.length) {
-    if (/\s/.test(query[index]!)) {
+    const char = query[index]!;
+    if (char === '-' || char === '/') {
+      const end = commentEnd(query, index);
+      if (end === index) break;
+      if (end < 0) return query.length;
+      index = end;
+    } else if ((char <= ' ' || char > '~') && /\s/.test(char)) {
       index++;
-      continue;
+    } else {
+      break;
     }
-    const end = commentEnd(query, index);
-    if (end === index) break;
-    if (end < 0) return query.length;
-    index = end;
   }
   return index;
 }
@@ -157,6 +160,10 @@ export function rewriteArrayBoundsText(query: string): string {
   let qualified = false;
 
   for (let i = 0; i < query.length; ) {
+    if (query[i] === ' ') {
+      i += 1;
+      continue;
+    }
     i = skipTrivia(query, i);
     if (i === query.length) break;
     const skipped = skipQuotedOrComment(query, i);

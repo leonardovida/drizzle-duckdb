@@ -75,21 +75,56 @@ import {
 export type { DuckDBClientLike, RowData } from './client.ts';
 
 // A statement can take multiple native calls (prepare/bind/run, or a probe
-// followed by an append). BEGIN must wait for the whole operation, just as
-// unrelated operations wait for COMMIT or ROLLBACK. Pooled sessions already
-// get this exclusivity from their leases.
-const connectionSlots = new WeakMap<object, Promise<void>>();
+// followed by an append), and BEGIN must not land between them. Statements on
+// a shared connection may overlap each other, as DuckDB queues their native
+// calls. A transaction waits for every earlier statement, and later work waits
+// for the transaction. Pooled sessions already get this from their leases.
+type ConnectionTurn = {
+  /** Settles when the transaction that opened this turn ends. */
+  open?: Promise<void>;
+  /** Statements that belong to this turn, waiting or running. */
+  statements: number;
+  drained?: () => void;
+};
+const connectionTurns = new WeakMap<object, ConnectionTurn>();
 
-async function acquireConnectionSlot(client: object): Promise<() => void> {
-  const previous = connectionSlots.get(client);
-  let release!: () => void;
-  const slot = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  connectionSlots.set(client, slot);
-  if (previous) await previous;
+function currentTurn(client: object): ConnectionTurn {
+  let turn = connectionTurns.get(client);
+  if (!turn) {
+    turn = { statements: 0 };
+    connectionTurns.set(client, turn);
+  }
+  return turn;
+}
+
+async function acquireForStatement(client: object): Promise<() => void> {
+  const turn = currentTurn(client);
+  // Count before waiting, so a later transaction queues behind this one.
+  turn.statements++;
+  if (turn.open) await turn.open;
   return () => {
-    if (connectionSlots.get(client) === slot) connectionSlots.delete(client);
+    if (--turn.statements === 0) turn.drained?.();
+  };
+}
+
+async function acquireForTransaction(client: object): Promise<() => void> {
+  const previous = currentTurn(client);
+  let release!: () => void;
+  const next: ConnectionTurn = {
+    open: new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+    statements: 0,
+  };
+  connectionTurns.set(client, next);
+  if (previous.open) await previous.open;
+  if (previous.statements) {
+    await new Promise<void>((resolve) => {
+      previous.drained = resolve;
+    });
+  }
+  return () => {
+    next.open = undefined;
     release();
   };
 }
@@ -171,7 +206,7 @@ async function runStatement<T>(
 ): Promise<T> {
   const scope = owner ?? (shared ? activeScopeEntry(client) : undefined);
   const release =
-    !scope && shared ? await acquireConnectionSlot(client) : undefined;
+    !scope && shared ? await acquireForStatement(client) : undefined;
   scope?.start();
   try {
     return await run();
@@ -711,7 +746,7 @@ export class DuckDBSession<
         'A transaction is already open on this connection. Use tx.transaction() to nest a transaction.'
       );
     }
-    const release = await acquireConnectionSlot(this.client);
+    const release = await acquireForTransaction(this.client);
     try {
       return await this.runTransaction(transaction);
     } finally {
@@ -901,10 +936,10 @@ export class DuckDBSession<
       scope?.assertActive();
       if (!scope && session.waitsForTransactions()) {
         // Wait for earlier statements, then let the native streaming marker
-        // reject interleaved operations. Holding the slot across yield would
+        // reject interleaved operations. Holding the turn across yield would
         // deadlock a query issued from the loop body.
-        while (connectionSlots.has(session.client))
-          await connectionSlots.get(session.client);
+        const release = await acquireForTransaction(session.client);
+        release();
       }
       let endedWithTransaction = false;
       const close = async () => {
