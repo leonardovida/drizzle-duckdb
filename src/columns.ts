@@ -808,7 +808,9 @@ function timestampLiteral(value: Date | string, withTimezone: boolean): string {
     if (Number.isNaN(value.getTime())) {
       throw new Error('Invalid Date parameter: cannot bind an invalid Date');
     }
-    return value.toISOString().replace('T', ' ').replace('Z', '+00');
+    // DuckDB rejects the signed six-digit year in extended ISO strings.
+    const time = value.toISOString().split('T')[1]!.replace('Z', '+00');
+    return `${dateStringFromDate(value)} ${time}`;
   }
 
   const parts = parseTimestampString(value);

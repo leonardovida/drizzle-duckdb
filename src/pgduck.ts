@@ -30,7 +30,7 @@ export interface PgDuckClient {
 }
 
 export interface PgDuckPoolClient extends PgDuckClient {
-  release(): void;
+  release(destroy?: boolean): void;
 }
 
 export interface PgDuckPool {
@@ -46,6 +46,11 @@ export function createPgDuckConnectionPool(
     acquire: () => pool.connect(),
     release(connection) {
       (connection as PgDuckPoolClient).release();
+    },
+    discard(connection) {
+      // node-postgres evicts a client released with true. A failed rollback
+      // can leave it in a transaction that must never reach the next caller.
+      (connection as PgDuckPoolClient).release(true);
     },
     async close() {
       if (typeof pool.end === 'function') {

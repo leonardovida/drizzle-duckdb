@@ -56,6 +56,12 @@ await db.transaction(async (tx) => {
 
 A stream that is still open when the callback returns is closed before `COMMIT` or `ROLLBACK`. Reading it afterwards throws instead of silently ending early.
 
+Run and await all transaction queries inside the callback. A saved `tx`, a
+prepared query built from it, or a lazy query that starts after the callback
+ends will reject. To reuse a query outside a transaction, prepare it on `db`.
+On a shared connection, use `tx.transaction()` for nested work. A second
+`db.transaction()` inside the callback rejects before sending another `BEGIN`.
+
 ## With Return Value
 
 ```typescript
