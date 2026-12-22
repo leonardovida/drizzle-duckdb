@@ -74,25 +74,100 @@ import {
 
 export type { DuckDBClientLike, RowData } from './client.ts';
 
-/**
- * A connection has one transaction, and every statement sent to it joins that
- * transaction. Without a pool, `db` and `db.transaction()` share the
- * connection, so an unrelated statement would join an open transaction: its
- * failure would abort it, and its writes would roll back with it. Queue such
- * statements until the transaction ends. Statements issued while the
- * transaction callback runs, even through `db`, keep running immediately so
- * that they cannot deadlock.
- */
-const openTransactions = new WeakMap<object, Promise<void>>();
-type TransactionScopeEntry = {
-  // Cleared when the transaction ends. Timers and promise continuations the
-  // callback left behind keep this async context, but must then queue.
-  active: boolean;
-  recordFailure: (error: unknown) => void;
-  // The transaction's open streams, so streams opened through `db` inside
-  // the callback are closed before COMMIT or ROLLBACK too.
-  openStreams?: Set<() => Promise<void>>;
+// A statement can take multiple native calls (prepare/bind/run, or a probe
+// followed by an append), and BEGIN must not land between them. Statements on
+// a shared connection may overlap each other, as DuckDB queues their native
+// calls. A transaction waits for every earlier statement, and later work waits
+// for the transaction. Pooled sessions already get this from their leases.
+type ConnectionTurn = {
+  /** Settles when the transaction that opened this turn ends. */
+  open?: Promise<void>;
+  /** Statements that belong to this turn, waiting or running. */
+  statements: number;
+  drained?: () => void;
 };
+const connectionTurns = new WeakMap<object, ConnectionTurn>();
+
+function currentTurn(client: object): ConnectionTurn {
+  let turn = connectionTurns.get(client);
+  if (!turn) {
+    turn = { statements: 0 };
+    connectionTurns.set(client, turn);
+  }
+  return turn;
+}
+
+async function acquireForStatement(client: object): Promise<() => void> {
+  const turn = currentTurn(client);
+  // Count before waiting, so a later transaction queues behind this one.
+  turn.statements++;
+  if (turn.open) await turn.open;
+  return () => {
+    if (--turn.statements === 0) turn.drained?.();
+  };
+}
+
+async function acquireForTransaction(client: object): Promise<() => void> {
+  const previous = currentTurn(client);
+  let release!: () => void;
+  const next: ConnectionTurn = {
+    open: new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+    statements: 0,
+  };
+  connectionTurns.set(client, next);
+  if (previous.open) await previous.open;
+  if (previous.statements) {
+    await new Promise<void>((resolve) => {
+      previous.drained = resolve;
+    });
+  }
+  return () => {
+    next.open = undefined;
+    release();
+  };
+}
+
+// The session and its prepared queries share one lifetime, even if a caller
+// keeps a reference after the physical connection returns to a pool.
+class TransactionScopeEntry {
+  active = true;
+  readonly failures: unknown[] = [];
+  readonly openStreams = new Set<() => Promise<void>>();
+  private running = 0;
+  private drained?: () => void;
+
+  assertActive(): void {
+    if (!this.active) {
+      throw new Error(
+        'The transaction ended. Run transaction queries inside the transaction callback.'
+      );
+    }
+  }
+
+  start(): void {
+    this.assertActive();
+    this.running++;
+  }
+
+  end(): void {
+    if (--this.running === 0) this.drained?.();
+  }
+
+  async finish(): Promise<void> {
+    this.active = false;
+    // A native appender, for example, can still be waiting on its column
+    // probe. It must finish on this lease, before either COMMIT or ROLLBACK.
+    if (this.running) {
+      await new Promise<void>((resolve) => {
+        this.drained = resolve;
+      });
+    }
+    for (const close of this.openStreams) await close();
+    this.openStreams.clear();
+  }
+}
 
 // Maps each client with a transaction open in this async context to that
 // transaction.
@@ -105,67 +180,44 @@ function activeScopeEntry(client: object): TransactionScopeEntry | undefined {
   return entry?.active ? entry : undefined;
 }
 
-function insideTransactionOn(client: object): boolean {
-  return activeScopeEntry(client) !== undefined;
-}
-
-async function waitForOpenTransaction(client: object): Promise<void> {
-  for (
-    let open = openTransactions.get(client);
-    open && !insideTransactionOn(client);
-    open = openTransactions.get(client)
-  ) {
-    await open;
-  }
-}
-
-async function acquireTransactionSlot(client: object): Promise<() => void> {
-  await waitForOpenTransaction(client);
-  // Check and claim in one tick, so two waiters cannot both claim the slot.
-  while (openTransactions.has(client) && !insideTransactionOn(client)) {
-    await waitForOpenTransaction(client);
-  }
-  let release!: () => void;
-  const previous = openTransactions.get(client);
-  openTransactions.set(
-    client,
-    new Promise<void>((resolve) => {
-      release = resolve;
-    })
-  );
-  return () => {
-    if (previous) {
-      openTransactions.set(client, previous);
-    } else {
-      openTransactions.delete(client);
-    }
-    release();
-  };
-}
-
 async function runInTransactionScope<T>(
-  client: object,
+  sharedClient: object | undefined,
+  entry: TransactionScopeEntry,
   run: () => Promise<T>
 ): Promise<T> {
-  const entry: TransactionScopeEntry = {
-    active: true,
-    recordFailure: () => undefined,
-  };
-  const scope = new Map(transactionScope.getStore());
-  scope.set(client, entry);
   try {
-    return await transactionScope.run(scope, run);
+    if (!sharedClient) return await run();
+    const scope = new Map(transactionScope.getStore());
+    scope.set(sharedClient, entry);
+    // A Drizzle builder is a lazy thenable. Resolve it inside the async
+    // context, otherwise a returned db query waits for its own transaction.
+    return await transactionScope.run(scope, async () => run());
   } finally {
-    entry.active = false;
+    await entry.finish();
   }
 }
 
-/**
- * A statement through `db` inside the callback runs in the transaction, so
- * its failure can abort it. Record it there, so COMMIT is probed first.
- */
-function recordInTransactionScope(client: object, error: unknown): void {
-  activeScopeEntry(client)?.recordFailure(error);
+async function runStatement<T>(
+  client: object,
+  shared: boolean,
+  owner: TransactionScopeEntry | undefined,
+  run: () => Promise<T>,
+  onError?: (error: unknown) => void
+): Promise<T> {
+  const scope = owner ?? (shared ? activeScopeEntry(client) : undefined);
+  const release =
+    !scope && shared ? await acquireForStatement(client) : undefined;
+  scope?.start();
+  try {
+    return await run();
+  } catch (error) {
+    scope?.failures.push(error);
+    onError?.(error);
+    throw error;
+  } finally {
+    scope?.end();
+    release?.();
+  }
 }
 
 function isNoActiveTransactionError(error: unknown): boolean {
@@ -467,7 +519,8 @@ export class DuckDBPreparedQuery<
     private decimalMode: 'number' | 'string' = 'number',
     private waitForTransactions = false,
     private relationalSelection?: readonly RelationalSelectionItem[],
-    private dateParams?: DateParamType
+    private dateParams?: DateParamType,
+    private scope?: TransactionScopeEntry
   ) {
     super(
       ...([
@@ -482,20 +535,18 @@ export class DuckDBPreparedQuery<
   async execute(
     placeholderValues: Record<string, unknown> | undefined = {}
   ): Promise<T['execute']> {
-    try {
-      return await this.executeQuery(placeholderValues);
-    } catch (error) {
-      this.onStatementError?.(error);
-      throw error;
-    }
+    return runStatement(
+      this.client,
+      this.waitForTransactions,
+      this.scope,
+      () => this.executeQuery(placeholderValues),
+      this.onStatementError
+    );
   }
 
   private async executeQuery(
     placeholderValues: Record<string, unknown>
   ): Promise<T['execute']> {
-    if (this.waitForTransactions) {
-      await waitForOpenTransaction(this.client);
-    }
     const filled = inlineSqlParams(
       this.dialect,
       this.queryString,
@@ -601,11 +652,7 @@ export class DuckDBSession<
   private hasWarnedArrayLiteral = false;
   private rollbackOnly = false;
   private rollbackOnlyCause: unknown;
-  // Streams opened through a transaction session, closed when it ends.
-  private openStreams: Set<() => Promise<void>> | undefined;
-  // Set on sessions that run a transaction. DuckDB aborts the transaction when
-  // a statement fails during execution, and a later COMMIT silently rolls back.
-  private statementFailures: unknown[] | undefined;
+  private scope?: TransactionScopeEntry;
 
   constructor(
     private client: DuckDBClientLike,
@@ -655,19 +702,30 @@ export class DuckDBSession<
         ? undefined
         : this.warnOnStringArrayLiteral,
       getScalarParamIndexes(query.params, (query as QueryWithTypings).typings),
-      this.statementFailures || this.waitsForTransactions()
-        ? this.recordStatementFailure
-        : undefined,
+      undefined,
       this.options.decimalMode,
       this.waitsForTransactions(),
       relationalSelectionOf(query),
-      this.options.dateParams
+      this.options.dateParams,
+      this.scope
     );
   }
 
   /** Root sessions on one shared connection queue behind its transaction. */
   private waitsForTransactions(): boolean {
-    return !this.statementFailures && !isPool(this.client);
+    return !this.scope && !isPool(this.client);
+  }
+
+  private currentScope(): TransactionScopeEntry | undefined {
+    return (
+      this.scope ??
+      (this.waitsForTransactions() ? activeScopeEntry(this.client) : undefined)
+    );
+  }
+
+  /** @internal */
+  assertTransactionActive(): void {
+    this.scope?.assertActive();
   }
 
   override async transaction<T>(
@@ -678,16 +736,19 @@ export class DuckDBSession<
       warnTransactionConfigIgnored();
     }
 
+    this.assertTransactionActive();
     if (isPool(this.client)) {
       return this.runTransaction(transaction, this.client);
     }
 
-    const client = this.client;
-    const release = await acquireTransactionSlot(client);
-    try {
-      return await runInTransactionScope(client, () =>
-        this.runTransaction(transaction)
+    if (this.currentScope()) {
+      throw new Error(
+        'A transaction is already open on this connection. Use tx.transaction() to nest a transaction.'
       );
+    }
+    const release = await acquireForTransaction(this.client);
+    try {
+      return await this.runTransaction(transaction);
     } finally {
       release();
     }
@@ -705,13 +766,8 @@ export class DuckDBSession<
       this.schema,
       this.options
     );
-    session.statementFailures = [];
-    session.openStreams = new Set();
-    const scopeEntry = pool ? undefined : activeScopeEntry(this.client);
-    if (scopeEntry) {
-      scopeEntry.recordFailure = session.recordStatementFailure;
-      scopeEntry.openStreams = session.openStreams;
-    }
+    const scope = new TransactionScopeEntry();
+    session.scope = scope;
 
     const tx = new DuckDBTransaction<TFullSchema, TSchema>(
       this.dialect,
@@ -727,20 +783,22 @@ export class DuckDBSession<
 
       let result: T;
       try {
-        result = await transaction(tx);
-        await session.closeOpenStreams();
+        result = await runInTransactionScope(
+          pool ? undefined : this.client,
+          scope,
+          () => transaction(tx)
+        );
         if (session.isRollbackOnly()) {
           throw session.rollbackOnlyError();
         }
         await session.assertTransactionNotAborted();
       } catch (error) {
-        await session.closeOpenStreams();
         connectionClean = await session.rollbackQuietly();
         throw error;
       }
 
       try {
-        await tx.execute(sql`commit`);
+        await session.executeControl('commit');
       } catch (error) {
         // A failed COMMIT usually ends the transaction already. Roll back in
         // case it did not, but surface the commit error.
@@ -774,13 +832,13 @@ export class DuckDBSession<
     );
   };
 
-  private recordStatementFailure = (error: unknown) => {
-    if (this.statementFailures) {
-      this.statementFailures.push(error);
-    } else if (this.waitsForTransactions()) {
-      recordInTransactionScope(this.client, error);
-    }
-  };
+  // Only the driver may issue these statements after the callback closes.
+  private async executeControl(
+    statement: 'commit' | 'rollback' | 'select 1'
+  ): Promise<void> {
+    this.logger.logQuery(statement, []);
+    await executeOnClient(this.client, statement, []);
+  }
 
   /**
    * DuckDB 1.x keeps parser, binder and catalog failures recoverable but
@@ -789,18 +847,19 @@ export class DuckDBSession<
    * transaction before committing.
    */
   private async assertTransactionNotAborted(): Promise<void> {
-    if (!this.statementFailures?.length) {
+    const failures = this.scope?.failures;
+    if (!failures?.length) {
       return;
     }
 
     try {
-      await this.execute(sql`select 1`);
+      await this.executeControl('select 1');
     } catch {
       const cause =
-        this.statementFailures.find(
+        failures.find(
           (error) =>
             !isSavepointSyntaxError(error) && !isTransactionAbortedError(error)
-        ) ?? this.statementFailures[0];
+        ) ?? failures[0];
       throw new Error(
         'DuckDB aborted the transaction because a statement inside it failed. No changes were committed. Rethrow the statement error, or catch it outside db.transaction(), instead of continuing the transaction.',
         { cause }
@@ -815,7 +874,7 @@ export class DuckDBSession<
    */
   private async rollbackQuietly(): Promise<boolean> {
     try {
-      await this.execute(sql`rollback`);
+      await this.executeControl('rollback');
       return true;
     } catch (error) {
       return isNoActiveTransactionError(error);
@@ -830,19 +889,6 @@ export class DuckDBSession<
    */
   lacksSavepoints(): boolean {
     return !isPool(this.client) && isNodeApiConnection(this.client);
-  }
-
-  /**
-   * A stream left open by the callback keeps the connection busy, so COMMIT
-   * and ROLLBACK would fail. Close it, and make further reads throw instead
-   * of ending early.
-   */
-  private async closeOpenStreams(): Promise<void> {
-    const streams = [...(this.openStreams ?? [])];
-    this.openStreams?.clear();
-    for (const close of streams) {
-      await close();
-    }
   }
 
   private rollbackOnlyError(): TransactionRollbackError {
@@ -882,19 +928,25 @@ export class DuckDBSession<
     stream: AsyncGenerator<T, void, void>
   ): AsyncGenerator<T, void, void> {
     const session = this;
-    const openStreams =
-      this.openStreams ??
-      (this.waitsForTransactions()
-        ? activeScopeEntry(this.client)?.openStreams
-        : undefined);
-    let endedWithTransaction = false;
-    const close = async () => {
-      endedWithTransaction = true;
-      await stream.return(undefined);
-    };
-    openStreams?.add(close);
-
+    const owner = this.currentScope();
     return (async function* () {
+      // A stream created on db before BEGIN can first acquire its connection
+      // inside the callback. Track it in the transaction that actually reads it.
+      const scope = owner ?? session.currentScope();
+      scope?.assertActive();
+      if (!scope && session.waitsForTransactions()) {
+        // Wait for earlier statements, then let the native streaming marker
+        // reject interleaved operations. Holding the turn across yield would
+        // deadlock a query issued from the loop body.
+        const release = await acquireForTransaction(session.client);
+        release();
+      }
+      let endedWithTransaction = false;
+      const close = async () => {
+        endedWithTransaction = true;
+        await stream.return(undefined);
+      };
+      scope?.openStreams.add(close);
       try {
         yield* stream;
         if (endedWithTransaction) {
@@ -903,26 +955,11 @@ export class DuckDBSession<
           );
         }
       } catch (error) {
-        if (!endedWithTransaction) {
-          session.recordStatementFailure(error);
-        }
+        if (!endedWithTransaction) scope?.failures.push(error);
         throw error;
       } finally {
-        openStreams?.delete(close);
+        scope?.openStreams.delete(close);
       }
-    })();
-  }
-
-  private afterOpenTransaction<T>(
-    stream: AsyncGenerator<T, void, void>
-  ): AsyncGenerator<T, void, void> {
-    if (!this.waitsForTransactions()) {
-      return stream;
-    }
-    const client = this.client;
-    return (async function* () {
-      await waitForOpenTransaction(client);
-      yield* stream;
     })();
   }
 
@@ -933,13 +970,11 @@ export class DuckDBSession<
     const { sql: queryString, params } = this.prepareQueryExecution(query);
 
     return this.trackStreamFailures(
-      this.afterOpenTransaction(
-        executeInBatches(this.client, queryString, params, {
-          decimalMode: this.options.decimalMode,
-          dateParams: this.options.dateParams,
-          ...options,
-        })
-      )
+      executeInBatches(this.client, queryString, params, {
+        decimalMode: this.options.decimalMode,
+        dateParams: this.options.dateParams,
+        ...options,
+      })
     ) as AsyncGenerator<GenericRowData<T>[], void, void>;
   }
 
@@ -949,30 +984,26 @@ export class DuckDBSession<
   ): AsyncGenerator<ExecuteBatchesRawChunk, void, void> {
     const { sql: queryString, params } = this.prepareQueryExecution(query);
     return this.trackStreamFailures(
-      this.afterOpenTransaction(
-        executeInBatchesRaw(this.client, queryString, params, {
-          decimalMode: this.options.decimalMode,
-          dateParams: this.options.dateParams,
-          ...options,
-        })
-      )
+      executeInBatchesRaw(this.client, queryString, params, {
+        decimalMode: this.options.decimalMode,
+        dateParams: this.options.dateParams,
+        ...options,
+      })
     );
   }
 
   async executeArrow(query: SQL): Promise<unknown> {
     const { sql: queryString, params } = this.prepareQueryExecution(query);
-    if (this.waitsForTransactions()) {
-      await waitForOpenTransaction(this.client);
-    }
-    try {
-      return await executeArrowOnClient(this.client, queryString, params, {
-        decimalMode: this.options.decimalMode,
-        dateParams: this.options.dateParams,
-      });
-    } catch (error) {
-      this.recordStatementFailure(error);
-      throw error;
-    }
+    return runStatement(
+      this.client,
+      this.waitsForTransactions(),
+      this.scope,
+      () =>
+        executeArrowOnClient(this.client, queryString, params, {
+          decimalMode: this.options.decimalMode,
+          dateParams: this.options.dateParams,
+        })
+    );
   }
 
   /**
@@ -996,64 +1027,66 @@ export class DuckDBSession<
     }
     const byName = new Map(columns.map((column) => [column.name, column]));
 
-    if (this.waitsForTransactions()) {
-      await waitForOpenTransaction(this.client);
-    }
-    try {
-      return await appendRowsOnClient(
-        this.client,
-        { table: name, schema },
-        rows.length,
-        (columnNames) => {
-          const known = new Set(columnNames);
-          for (const column of columns) {
-            if (!known.has(column.name)) {
-              throw new Error(
-                `appendRows(): column "${column.name}" is not a column of table "${name}".`
-              );
-            }
-          }
-          const plan = columnNames.map((columnName) => {
-            const column = byName.get(columnName);
-            return column
-              ? { column, key: keyOf.get(column) ?? column.name }
-              : undefined;
-          });
-          return (rowIndex, columnIndex) => {
-            const entry = plan[columnIndex];
-            // Columns the Drizzle table does not declare take their default.
-            if (!entry) return APPEND_DEFAULT;
-            const { column, key } = entry;
-            let value = (rows[rowIndex] as Record<string, unknown>)[key];
-            if (value === undefined) {
-              if (column.defaultFn !== undefined) {
-                value = column.defaultFn();
-              } else if (column.onUpdateFn !== undefined) {
-                value = column.onUpdateFn();
-              } else {
-                return APPEND_DEFAULT;
+    return runStatement(
+      this.client,
+      this.waitsForTransactions(),
+      this.scope,
+      () =>
+        appendRowsOnClient(
+          this.client,
+          { table: name, schema },
+          rows.length,
+          (columnNames) => {
+            const known = new Set(columnNames);
+            for (const column of columns) {
+              if (!known.has(column.name)) {
+                throw new Error(
+                  `appendRows(): column "${column.name}" is not a column of table "${name}".`
+                );
               }
             }
-            if (value === null) return null;
-            if (is(value, SQL)) {
-              throw new Error(
-                `appendRows(): column "${column.name}" got a SQL expression, which the appender cannot evaluate. Use db.insert() for such rows.`
-              );
-            }
-            const driverValue = column.mapToDriverValue(value);
-            if (is(driverValue, SQL)) {
-              throw new Error(
-                `appendRows(): column "${column.name}" encodes this value as a SQL literal (a struct, union, empty list, or a list of objects or blobs), which the appender cannot take. Use db.insert() for such rows.`
-              );
-            }
-            return driverValue;
-          };
-        }
-      );
-    } catch (error) {
-      this.recordStatementFailure(error);
-      throw error;
-    }
+            const plan = columnNames.map((columnName) => {
+              const column = byName.get(columnName);
+              return column
+                ? { column, key: keyOf.get(column) ?? column.name }
+                : undefined;
+            });
+            return (rowIndex, columnIndex) => {
+              const entry = plan[columnIndex];
+              // Columns the Drizzle table does not declare take their default.
+              if (!entry) return APPEND_DEFAULT;
+              const { column, key } = entry;
+              const row = rows[rowIndex]!;
+              let value = Object.hasOwn(row, key) ? row[key] : undefined;
+              if (value === undefined) {
+                if (column.defaultFn !== undefined) {
+                  value = column.defaultFn();
+                } else if (
+                  column.default === undefined &&
+                  column.onUpdateFn !== undefined
+                ) {
+                  value = column.onUpdateFn();
+                } else {
+                  return APPEND_DEFAULT;
+                }
+              }
+              if (value === null) return null;
+              if (is(value, SQL)) {
+                throw new Error(
+                  `appendRows(): column "${column.name}" got a SQL expression, which the appender cannot evaluate. Use db.insert() for such rows.`
+                );
+              }
+              const driverValue = column.mapToDriverValue(value);
+              if (is(driverValue, SQL)) {
+                throw new Error(
+                  `appendRows(): column "${column.name}" encodes this value as a SQL literal (a struct, union, empty list, or a list of objects or blobs), which the appender cannot take. Use db.insert() for such rows.`
+                );
+              }
+              return driverValue;
+            };
+          }
+        )
+    );
   }
 
   markRollbackOnly(cause?: unknown): void {
@@ -1250,6 +1283,7 @@ export class DuckDBTransaction<
     transaction: (tx: DuckDBTransaction<TFullSchema, TSchema>) => Promise<T>
   ): Promise<T> {
     const internals = this.getInternals();
+    internals.session.assertTransactionActive();
     const savepoint = `drizzle_savepoint_${this.nestedIndex + 1}`;
     const savepointSql = sql.raw(`savepoint ${savepoint}`);
     const releaseSql = sql.raw(`release savepoint ${savepoint}`);
@@ -1301,14 +1335,16 @@ export class DuckDBTransaction<
     }
   }
 
-  private runNestedWithoutSavepoint<T>(
+  private async runNestedWithoutSavepoint<T>(
     transaction: (tx: DuckDBTransaction<TFullSchema, TSchema>) => Promise<T>,
     nestedTx: DuckDBTransaction<TFullSchema, TSchema>
   ): Promise<T> {
-    return transaction(nestedTx).catch((error) => {
+    try {
+      return await transaction(nestedTx);
+    } catch (error) {
       this.markRollbackOnly(error);
       throw error;
-    });
+    }
   }
 }
 

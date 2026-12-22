@@ -75,6 +75,7 @@ import {
 import {
   parseTimestampString,
   subMillisecondMicros,
+  TIMESTAMP_INFINITY_MICROS,
   timestampStringToDateInput,
 } from './time.ts';
 import { assignOwnProperty } from './own-property.ts';
@@ -97,6 +98,10 @@ function dateToMicros(value: Date | string | number | bigint): bigint {
     // Assume JS milliseconds
     return BigInt(Math.trunc(value)) * 1000n;
   }
+
+  const text = value.trim().toLowerCase();
+  if (text === 'infinity') return TIMESTAMP_INFINITY_MICROS;
+  if (text === '-infinity') return -TIMESTAMP_INFINITY_MICROS;
 
   // Strings without an offset are treated as UTC. Date only keeps
   // milliseconds, so the remaining microsecond digits are added back.
@@ -486,6 +491,16 @@ function inferItemsType(
   return declared ? resolveDeclaredType(declared, inferred) : inferred;
 }
 
+// Native HUGEINT binding can reinterpret bit 127 as a sign bit instead of
+// reporting overflow. Check native container members as well as scalar params.
+export function assertHugeIntRange(value: bigint): void {
+  if (BigInt.asIntN(128, value) !== value) {
+    throw new RangeError(
+      'Bigint is outside the signed HUGEINT range. Bind a string and cast it for larger values.'
+    );
+  }
+}
+
 /**
  * Infer the DuckDB type of a node-api value from all of its items. Returns
  * undefined for values it does not know, which leaves them to node-api.
@@ -501,6 +516,7 @@ function inferNodeApiType(value: DuckDBValue): DuckDBType | undefined {
     case 'boolean':
       return BOOLEAN;
     case 'bigint':
+      assertHugeIntRange(value);
       return HUGEINT;
     case 'object':
       break;

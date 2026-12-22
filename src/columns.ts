@@ -701,7 +701,9 @@ function resolveTimeType(options: TimeOptions): DuckDbTimeType {
  */
 function timestampLiteral(value: Date | string, withTimezone: boolean): string {
   if (value instanceof Date) {
-    return value.toISOString().replace('T', ' ').replace('Z', '+00');
+    // DuckDB rejects the signed six-digit year in extended ISO strings.
+    const time = value.toISOString().split('T')[1]!.replace('Z', '+00');
+    return `${dateStringFromDate(value)} ${time}`;
   }
 
   const parts = parseTimestampString(value);
