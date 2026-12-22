@@ -25,6 +25,7 @@ import { createRequire } from 'node:module';
 import type { AST, Parser } from 'node-sql-parser';
 
 import {
+  commentEnd,
   dollarTagAt,
   isEscapeStringAt,
   rewriteArrayBoundsText,
@@ -101,7 +102,7 @@ function getCachedOrTransform(
 
 const DEBUG_ENV = 'DRIZZLE_DUCKDB_DEBUG_AST';
 
-const ARRAY_BOUNDS_PATTERN = /\barray_(?:lower|upper)\s*\(/i;
+const ARRAY_BOUNDS_PATTERN = /\barray_(?:lower|upper)\s*(?:\(|\/\*|--)/i;
 const JOIN_PATTERN = /\bjoin\b/i;
 const UNION_PATTERN = /\bunion\b/i;
 const WITH_PATTERN = /\bwith\b/i;
@@ -175,15 +176,11 @@ function scanSqlTokens(query: string): SqlTokens | undefined {
       const text = query.slice(index + 1, end);
       (char === "'" ? tokens.strings : tokens.identifiers).push(text);
       index = end + 1;
-    } else if (char === '-' && query[index + 1] === '-') {
+    } else if (query.startsWith('--', index) || query.startsWith('/*', index)) {
       tokens.comments += 1;
-      const end = query.indexOf('\n', index);
-      index = end === -1 ? query.length : end + 1;
-    } else if (char === '/' && query[index + 1] === '*') {
-      tokens.comments += 1;
-      const end = query.indexOf('*/', index + 2);
-      if (end === -1) return undefined;
-      index = end + 2;
+      const end = commentEnd(query, index);
+      if (end < 0) return undefined;
+      index = end;
     } else if (char === '$') {
       PARAM_STICKY.lastIndex = index;
       const param = PARAM_STICKY.exec(query);

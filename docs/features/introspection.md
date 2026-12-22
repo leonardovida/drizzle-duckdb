@@ -55,6 +55,10 @@ When `--url` names a local file that does not exist, the CLI exits with code 1 w
 
 Before writing anything, the CLI checks that the `--database` and every `--schema` exist. If one is missing it exits with code 1, names the missing database or schema and lists the available ones, and leaves the output file untouched. A schema that exists but has no tables still writes an empty module and prints a warning.
 
+Keep `--out` and `--json` separate from each other, the database file and the
+local DuckLake catalog. The CLI rejects conflicting paths, including links
+to the same existing file, with exit code 2.
+
 ### Examples
 
 **Local database:**

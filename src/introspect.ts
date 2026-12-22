@@ -3,6 +3,7 @@ import type { AnyRelations, EmptyRelations } from 'drizzle-orm/relations';
 import type { RowData } from './client.ts';
 import type { DuckDBDatabase } from './driver.ts';
 import { splitTopLevel } from './sql/split-top-level.ts';
+import { textParam } from './sql/text-param.ts';
 
 export { splitTopLevel } from './sql/split-top-level.ts';
 
@@ -285,7 +286,7 @@ const SKIPPED_CATALOGS = ['system', 'temp'];
 
 function buildDatabaseFilter(columnName: string, database: string | null): SQL {
   if (database) {
-    return sql`${sql.raw(columnName)} = ${database}`;
+    return sql`${sql.raw(columnName)} = ${textParam(database)}`;
   }
   return sql`${sql.raw(columnName)} NOT IN (${sql.join(
     SKIPPED_CATALOGS.map((name) => sql`${name}`),
@@ -298,7 +299,7 @@ function buildSchemaFilter(columnName: string, schemas: string[]): SQL {
     return sql`1 = 0`;
   }
 
-  const schemaFragments = schemas.map((schema) => sql`${schema}`);
+  const schemaFragments = schemas.map((schema) => sql`${textParam(schema)}`);
   return sql`${sql.raw(columnName)} IN (${sql.join(
     schemaFragments,
     sql.raw(', ')

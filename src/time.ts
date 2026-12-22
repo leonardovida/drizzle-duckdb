@@ -1,4 +1,6 @@
 const MICROS_PER_DAY = 86_400_000_000n;
+/** DuckDB uses the positive and negative values of this sentinel for infinity. */
+export const TIMESTAMP_INFINITY_MICROS = 9_223_372_036_854_775_807n;
 
 /**
  * A JS Date keeps milliseconds, but DuckDB timestamps carry microseconds. The
@@ -50,10 +52,11 @@ export function timeFromMicros(value: bigint): string {
 }
 
 const TIMESTAMP_STRING_PATTERN =
-  /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}(?::\d{2})?)(?:\.(\d+))?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$/i;
+  /^(\d{4,6})-(\d{2})-(\d{2})( \(BC\))?(?:[T ](\d{2}:\d{2}(?::\d{2})?)(?:\.(\d+))?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$/i;
 
 export interface TimestampStringParts {
   date: string;
+  isoDate: string;
   time?: string;
   fraction?: string;
   /** `Z` or a `+HH:MM` / `-HH:MM` offset. */
@@ -80,9 +83,33 @@ export function parseTimestampString(
     return undefined;
   }
 
-  const [, date, time, fraction, offset] = match;
+  const [, yyyy, mm, dd, era, time, fraction, offset] = match;
+  // JS normalizes February 30 and April 31 into the next month. Validate
+  // before applying the offset, which can legitimately cross a day boundary.
+  const year = era ? 1 - Number(yyyy) : Number(yyyy);
+  const month = Number(mm);
+  const day = Number(dd);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days =
+    month === 2 ? (leap ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31;
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > days ||
+    (era && Number(yyyy) === 0)
+  ) {
+    throw new Error(`Invalid timestamp string: ${value}`);
+  }
+  // DuckDB prints 1 BC as 0001 (BC). ECMAScript uses year zero and
+  // requires a sign and six digits outside the 0000..9999 range.
+  const isoYear =
+    year >= 0 && year <= 9999
+      ? String(year).padStart(4, '0')
+      : (year < 0 ? '-' : '+') + String(Math.abs(year)).padStart(6, '0');
   return {
-    date: date!,
+    date: `${yyyy}-${mm}-${dd}${era ?? ''}`,
+    isoDate: `${isoYear}-${mm}-${dd}`,
     time,
     fraction,
     offset: offset ? normalizeOffset(offset) : undefined,
@@ -100,7 +127,7 @@ export function timestampStringToDateInput(
   if (parts) {
     const time = parts.time ?? '00:00';
     const fraction = parts.fraction ? `.${parts.fraction}` : '';
-    return `${parts.date}T${time}${fraction}${parts.offset ?? 'Z'}`;
+    return `${parts.isoDate}T${time}${fraction}${parts.offset ?? 'Z'}`;
   }
 
   const normalized =
@@ -112,6 +139,11 @@ export function timestampStringToDateInput(
     : `${normalized}Z`;
 }
 
+// The date prefix of an extended ISO year has a different length.
+function utcClockTime(date: Date): string {
+  return date.toISOString().split('T')[1]!.slice(0, 8);
+}
+
 /**
  * Rewrite parsed timestamp parts as a UTC wall time (`YYYY-MM-DD HH:MM:SS`
  * plus the original fractional digits, without an offset). A missing offset
@@ -121,15 +153,12 @@ export function utcTimestampString(
   parts: TimestampStringParts
 ): string | undefined {
   const date = new Date(
-    `${parts.date}T${parts.time ?? '00:00'}${parts.offset ?? 'Z'}`
+    `${parts.isoDate}T${parts.time ?? '00:00'}${parts.offset ?? 'Z'}`
   );
   if (isNaN(date.getTime())) {
     return undefined;
   }
-  const base = date
-    .toISOString()
-    .replace(/\.\d+Z$/, '')
-    .replace('T', ' ');
+  const base = `${dateStringFromDate(date)} ${utcClockTime(date)}`;
   return parts.fraction ? `${base}.${parts.fraction}` : base;
 }
 
@@ -149,9 +178,7 @@ export function timestampStringFromMicros(
     fraction += 1_000_000n;
   }
   const date = new Date(Number(seconds) * 1000);
-  const time = [date.getUTCHours(), date.getUTCMinutes(), date.getUTCSeconds()]
-    .map((part) => String(part).padStart(2, '0'))
-    .join(':');
+  const time = utcClockTime(date);
   const digits =
     fraction === 0n ? '' : `.${pad(fraction, 6).replace(/0+$/, '')}`;
   const [day, era] = splitEra(dateStringFromDate(date));

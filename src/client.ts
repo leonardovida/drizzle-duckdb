@@ -27,6 +27,7 @@ import {
 } from '@duckdb/node-api';
 import {
   DUCKDB_VALUE_MARKER,
+  assertHugeIntRange,
   type AnyDuckDBValueWrapper,
   typedNodeApiParam,
   withNodeApiItemTypeHint,
@@ -35,7 +36,7 @@ import {
 import { isPgArrayLiteral, parsePgArrayLiteral } from './array-literals.ts';
 import type { PgDuckClient, PgDuckField, PgDuckQueryResult } from './pgduck.ts';
 import { assignOwnProperty } from './own-property.ts';
-import { rememberDroppedMicros } from './time.ts';
+import { rememberDroppedMicros, TIMESTAMP_INFINITY_MICROS } from './time.ts';
 import {
   readChunkRows,
   readChunkObjects,
@@ -357,7 +358,11 @@ function toNodeApiValue(value: unknown, typeHint?: DuckDBType): DuckDBValue {
 
   // Fast path 2: primitives (most common)
   const t = typeof value;
-  if (t === 'string' || t === 'number' || t === 'bigint' || t === 'boolean') {
+  if (typeof value === 'bigint') {
+    assertHugeIntRange(value);
+    return value;
+  }
+  if (t === 'string' || t === 'number' || t === 'boolean') {
     return value as DuckDBValue;
   }
 
@@ -693,8 +698,6 @@ function wrapUnsupportedNodeApiTypeError(
   return wrapped;
 }
 
-/** DuckDB stores `infinity` and `-infinity` timestamps as the int64 extremes. */
-const TIMESTAMP_INFINITY_MICROS = 9_223_372_036_854_775_807n;
 const MAX_DATE_MILLIS = 8_640_000_000_000_000n;
 const MAX_SAFE_MICROS = BigInt(Number.MAX_SAFE_INTEGER);
 /** DuckDB stores `infinity` and `-infinity` dates as the int32 extremes. */
@@ -1811,6 +1814,17 @@ function appendCell(
 ): void {
   if (value === APPEND_DEFAULT) {
     appender.appendDefault();
+    return;
+  }
+  if (
+    typeof value === 'bigint' &&
+    columnType.typeId === DuckDBTypeId.UHUGEINT
+  ) {
+    // Appenders know the target type, so the upper unsigned half is valid.
+    if (BigInt.asUintN(128, value) !== value) {
+      throw new RangeError('Bigint is outside the UHUGEINT range.');
+    }
+    appender.appendValue(value, columnType);
     return;
   }
   const nodeValue = toNodeApiValue(value, columnType);
