@@ -1,6 +1,6 @@
 import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
 import { integer, numeric, pgTable, text } from 'drizzle-orm/pg-core';
-import { asc, count, desc, eq } from 'drizzle-orm';
+import { asc, count, desc, eq, type SQL } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { drizzle } from '../src/index.ts';
 
@@ -11,6 +11,9 @@ const people = pgTable('people', {
   name: text('name'),
   score: numeric('score', { precision: 10, scale: 2 }),
 });
+
+// drizzle-orm before 0.45 has no type for a subquery as a selected field.
+const scalar = <T>(subquery: unknown) => subquery as SQL.Aliased<T>;
 
 describe('selected fields', () => {
   let instance: DuckDBInstance;
@@ -45,7 +48,11 @@ describe('selected fields', () => {
       .limit(1)
       .as('best');
     const query = db
-      .select({ name: cities.name, population, best })
+      .select({
+        name: cities.name,
+        population: scalar<number>(population),
+        best: scalar<string>(best),
+      })
       .from(cities);
     const expected = [
       { name: 'Paris', population: 1, best: '9.50' },

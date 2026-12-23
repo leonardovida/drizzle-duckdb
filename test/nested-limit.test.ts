@@ -1,5 +1,5 @@
 import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
-import { desc, eq, exists, sql } from 'drizzle-orm';
+import { desc, eq, exists, sql, type SQL } from 'drizzle-orm';
 import { integer, pgTable } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { drizzle } from '../src/index.ts';
@@ -9,6 +9,9 @@ const children = pgTable('children', {
   id: integer('id'),
   parentId: integer('parent_id'),
 });
+
+// drizzle-orm before 0.45 has no type for a subquery as a selected field.
+const scalar = <T>(subquery: unknown) => subquery as SQL.Aliased<T>;
 
 // DuckDB rejects a bound LIMIT or OFFSET in a correlated subquery.
 describe('limits in correlated subqueries', () => {
@@ -39,7 +42,10 @@ describe('limits in correlated subqueries', () => {
   test('scalar fields, filters and lateral joins', async () => {
     expect(
       await db
-        .select({ id: parents.id, latest: latest().as('latest') })
+        .select({
+          id: parents.id,
+          latest: scalar<number>(latest().as('latest')),
+        })
         .from(parents)
         .orderBy(parents.id)
     ).toEqual([
@@ -50,12 +56,18 @@ describe('limits in correlated subqueries', () => {
       { id: 1 },
     ]);
     // drizzle-orm 0.40 has no lateral joins.
-    if (!('leftJoinLateral' in db.select().from(parents))) return;
     const top = latest(2).as('top');
+    const joined = db
+      .select({ parent: parents.id, child: top.id })
+      .from(parents) as unknown as {
+      leftJoinLateral?: (source: unknown, on: SQL) => typeof ordered;
+    };
+    const ordered = db
+      .select({ parent: parents.id, child: parents.id })
+      .from(parents);
+    if (!joined.leftJoinLateral) return;
     expect(
-      await db
-        .select({ parent: parents.id, child: top.id })
-        .from(parents)
+      await joined
         .leftJoinLateral(top, sql`true`)
         .orderBy(parents.id, desc(top.id))
     ).toEqual([
@@ -68,7 +80,10 @@ describe('limits in correlated subqueries', () => {
   test('offsets, set operations and placeholders', async () => {
     const second = latest().offset(1).as('second');
     expect(
-      await db.select({ second }).from(parents).where(eq(parents.id, 1))
+      await db
+        .select({ second: scalar<number>(second) })
+        .from(parents)
+        .where(eq(parents.id, 1))
     ).toEqual([{ second: 2 }]);
 
     // DuckDB 1.5.0 returns null when both sides have their own limit.
@@ -83,7 +98,10 @@ describe('limits in correlated subqueries', () => {
       .limit(1)
       .as('either');
     expect(
-      await db.select({ either }).from(parents).where(eq(parents.id, 1))
+      await db
+        .select({ either: scalar<number>(either) })
+        .from(parents)
+        .where(eq(parents.id, 1))
     ).toEqual([{ either: 3 }]);
 
     const prepared = db
