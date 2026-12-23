@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { entityKind, is } from 'drizzle-orm/entity';
 import type { Logger } from 'drizzle-orm/logger';
 import { NoopLogger } from 'drizzle-orm/logger';
-import { getTableConfig } from 'drizzle-orm/pg-core';
+import { getTableName, getTableSchema } from 'drizzle-orm/table';
+import { getTableColumns } from 'drizzle-orm/utils';
 import type { PgColumn, PgTable } from 'drizzle-orm/pg-core';
 import {
   PgAsyncPreparedQuery,
@@ -21,6 +22,7 @@ import type {
 import type { AnyRelations, EmptyRelations } from 'drizzle-orm/relations';
 import {
   fillPlaceholders,
+  isSQLWrapper,
   type Query,
   SQL,
   sql,
@@ -29,14 +31,12 @@ import {
 import type { WithSubquery } from 'drizzle-orm/subquery';
 import { Column } from 'drizzle-orm/column';
 import type { Assume } from 'drizzle-orm/utils';
-import type {
-  WithCacheConfig,
-  QueryMetadata,
-} from 'drizzle-orm/cache/core/types';
 import { skipQuotedOrComment } from './sql/array-bounds-text.ts';
 import { resolveFieldDecoder } from './sql/result-mapper.ts';
+import { arraySuffix } from './array-types.ts';
+import { appendValueOf } from './value-wrappers-core.ts';
 import { TransactionRollbackError } from 'drizzle-orm/errors';
-import type { ParamKind } from './codecs.ts';
+import type { ParamKinds } from './codecs.ts';
 import type { DuckDBDialect } from './dialect.ts';
 import { mapperFieldsOf, paramKindsOf } from './dialect.ts';
 import type {
@@ -54,10 +54,12 @@ import {
   executeOnClient,
   prepareParams,
   type DateParamType,
+  type ExecuteArraysResult,
   type ExecuteBatchesRawChunk,
   type ExecuteInBatchesOptions,
+  type StreamBatchesOptions,
 } from './client.ts';
-import { isPool } from './client.ts';
+import { isNodeApiConnection, isPool } from './client.ts';
 import {
   createDuckDBSelectMethods,
   DuckDBQueryBuilder,
@@ -66,25 +68,100 @@ import {
 
 export type { DuckDBClientLike, RowData } from './client.ts';
 
-/**
- * A connection has one transaction, and every statement sent to it joins that
- * transaction. Without a pool, `db` and `db.transaction()` share the
- * connection, so an unrelated statement would join an open transaction: its
- * failure would abort it, and its writes would roll back with it. Queue such
- * statements until the transaction ends. Statements issued while the
- * transaction callback runs, even through `db`, keep running immediately so
- * that they cannot deadlock.
- */
-const openTransactions = new WeakMap<object, Promise<void>>();
-type TransactionScopeEntry = {
-  // Cleared when the transaction ends. Timers and promise continuations the
-  // callback left behind keep this async context, but must then queue.
-  active: boolean;
-  recordFailure: (error: unknown) => void;
-  // The transaction's open streams, so streams opened through `db` inside
-  // the callback are closed before COMMIT or ROLLBACK too.
-  openStreams?: Set<() => Promise<void>>;
+// A statement can take multiple native calls (prepare/bind/run, or a probe
+// followed by an append), and BEGIN must not land between them. Statements on
+// a shared connection may overlap each other, as DuckDB queues their native
+// calls. A transaction waits for every earlier statement, and later work waits
+// for the transaction. Pooled sessions already get this from their leases.
+type ConnectionTurn = {
+  /** Settles when the transaction that opened this turn ends. */
+  open?: Promise<void>;
+  /** Statements that belong to this turn, waiting or running. */
+  statements: number;
+  drained?: () => void;
 };
+const connectionTurns = new WeakMap<object, ConnectionTurn>();
+
+function currentTurn(client: object): ConnectionTurn {
+  let turn = connectionTurns.get(client);
+  if (!turn) {
+    turn = { statements: 0 };
+    connectionTurns.set(client, turn);
+  }
+  return turn;
+}
+
+async function acquireForStatement(client: object): Promise<() => void> {
+  const turn = currentTurn(client);
+  // Count before waiting, so a later transaction queues behind this one.
+  turn.statements++;
+  if (turn.open) await turn.open;
+  return () => {
+    if (--turn.statements === 0) turn.drained?.();
+  };
+}
+
+async function acquireForTransaction(client: object): Promise<() => void> {
+  const previous = currentTurn(client);
+  let release!: () => void;
+  const next: ConnectionTurn = {
+    open: new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+    statements: 0,
+  };
+  connectionTurns.set(client, next);
+  if (previous.open) await previous.open;
+  if (previous.statements) {
+    await new Promise<void>((resolve) => {
+      previous.drained = resolve;
+    });
+  }
+  return () => {
+    next.open = undefined;
+    release();
+  };
+}
+
+// The session and its prepared queries share one lifetime, even if a caller
+// keeps a reference after the physical connection returns to a pool.
+class TransactionScopeEntry {
+  active = true;
+  readonly failures: unknown[] = [];
+  readonly openStreams = new Set<() => Promise<void>>();
+  private running = 0;
+  private drained?: () => void;
+
+  assertActive(): void {
+    if (!this.active) {
+      throw new Error(
+        'The transaction ended. Run transaction queries inside the transaction callback.'
+      );
+    }
+  }
+
+  start(): void {
+    this.assertActive();
+    this.running++;
+  }
+
+  end(): void {
+    if (--this.running === 0) this.drained?.();
+  }
+
+  async finish(): Promise<void> {
+    this.active = false;
+    // A native appender, for example, can still be waiting on its column
+    // probe. It must finish on this lease, before either COMMIT or ROLLBACK.
+    if (this.running) {
+      await new Promise<void>((resolve) => {
+        this.drained = resolve;
+      });
+    }
+    for (const close of this.openStreams) await close();
+    this.openStreams.clear();
+  }
+}
 
 // Maps each client with a transaction open in this async context to that
 // transaction.
@@ -97,67 +174,44 @@ function activeScopeEntry(client: object): TransactionScopeEntry | undefined {
   return entry?.active ? entry : undefined;
 }
 
-function insideTransactionOn(client: object): boolean {
-  return activeScopeEntry(client) !== undefined;
-}
-
-async function waitForOpenTransaction(client: object): Promise<void> {
-  for (
-    let open = openTransactions.get(client);
-    open && !insideTransactionOn(client);
-    open = openTransactions.get(client)
-  ) {
-    await open;
-  }
-}
-
-async function acquireTransactionSlot(client: object): Promise<() => void> {
-  await waitForOpenTransaction(client);
-  // Check and claim in one tick, so two waiters cannot both claim the slot.
-  while (openTransactions.has(client) && !insideTransactionOn(client)) {
-    await waitForOpenTransaction(client);
-  }
-  let release!: () => void;
-  const previous = openTransactions.get(client);
-  openTransactions.set(
-    client,
-    new Promise<void>((resolve) => {
-      release = resolve;
-    })
-  );
-  return () => {
-    if (previous) {
-      openTransactions.set(client, previous);
-    } else {
-      openTransactions.delete(client);
-    }
-    release();
-  };
-}
-
 async function runInTransactionScope<T>(
-  client: object,
+  sharedClient: object | undefined,
+  entry: TransactionScopeEntry,
   run: () => Promise<T>
 ): Promise<T> {
-  const entry: TransactionScopeEntry = {
-    active: true,
-    recordFailure: () => undefined,
-  };
-  const scope = new Map(transactionScope.getStore());
-  scope.set(client, entry);
   try {
-    return await transactionScope.run(scope, run);
+    if (!sharedClient) return await run();
+    const scope = new Map(transactionScope.getStore());
+    scope.set(sharedClient, entry);
+    // A Drizzle builder is a lazy thenable. Resolve it inside the async
+    // context, otherwise a returned db query waits for its own transaction.
+    return await transactionScope.run(scope, async () => run());
   } finally {
-    entry.active = false;
+    await entry.finish();
   }
 }
 
-/**
- * A statement through `db` inside the callback runs in the transaction, so
- * its failure can abort it. Record it there, so COMMIT is probed first.
- */
-function recordInTransactionScope(client: object, error: unknown): void {
-  activeScopeEntry(client)?.recordFailure(error);
+async function runStatement<T>(
+  client: object,
+  shared: boolean,
+  owner: TransactionScopeEntry | undefined,
+  run: () => Promise<T>,
+  onError?: (error: unknown) => void
+): Promise<T> {
+  const scope = owner ?? (shared ? activeScopeEntry(client) : undefined);
+  const release =
+    !scope && shared ? await acquireForStatement(client) : undefined;
+  scope?.start();
+  try {
+    return await run();
+  } catch (error) {
+    scope?.failures.push(error);
+    onError?.(error);
+    throw error;
+  } finally {
+    scope?.end();
+    release?.();
+  }
 }
 
 function isNoActiveTransactionError(error: unknown): boolean {
@@ -186,7 +240,7 @@ function isTransactionAbortedError(error: unknown): boolean {
 const TRANSACTION_CONFIG_ERROR =
   'Transaction config is not supported by DuckDB, which has no SET TRANSACTION statement. Remove the config argument (isolationLevel, accessMode, deferrable).';
 
-/** Any config object, even an empty one, is rejected. */
+/** Reject any transaction config with at least one defined option. */
 function assertNoTransactionConfig(config: unknown): void {
   // An object with no option set asks for nothing, so it is accepted.
   if (
@@ -199,36 +253,17 @@ function assertNoTransactionConfig(config: unknown): void {
 }
 
 /**
- * Params bound to a non-array column must keep their string value even when
- * it looks like a Postgres array literal, for example `{}` in a text column
- * or a braced UUID in a uuid column. Params without a column are coerced.
- */
-function getScalarParamIndexes(
-  kinds: ReadonlyMap<number, ParamKind> | undefined
-): Set<number> | undefined {
-  let indexes: Set<number> | undefined;
-  for (const [index, kind] of kinds ?? []) {
-    if (kind === 'scalar') {
-      indexes ??= new Set();
-      indexes.add(index);
-    }
-  }
-  return indexes;
-}
-
-/**
  * An empty array has no item type to bind a list with. DuckDB casts the
  * string '[]' to an empty list of the column type instead, so params bound to
  * a pg-core array column bind their empty array that way.
  */
 function bindEmptyArrays(
   values: unknown[],
-  kinds: ReadonlyMap<number, ParamKind> | undefined
+  kinds: ParamKinds | undefined
 ): unknown[] {
-  if (!kinds) return values;
+  if (!kinds?.arrays) return values;
   let result = values;
-  for (const [index, kind] of kinds) {
-    if (kind !== 'array') continue;
+  for (const index of kinds.arrays) {
     const value = values[index];
     if (value !== '{}' && !(Array.isArray(value) && value.length === 0)) {
       continue;
@@ -248,31 +283,59 @@ function isNumericColumn(decoder: unknown): boolean {
 
 /**
  * DECIMAL columns are read as exact strings so numeric() columns keep every
- * digit, as node-postgres does for NUMERIC. Any other field, such as
- * sql`sum(${t.price})`, keeps the JS number it had before.
+ * digit, as node-postgres does for NUMERIC. Fields that decode to a string,
+ * such as Drizzle's sum() and avg(), keep them too, without trailing zeros.
+ * Any other field, such as sql`sum(${t.price})`, gets a JS number.
  */
 function restoreNonNumericDecimals(
   rows: unknown[][],
   fields: readonly unknown[],
   decimalColumns: readonly number[]
 ): void {
-  const toNumber = decimalColumns.filter(
-    (index) =>
-      !isNumericColumn(
-        fields[index] !== undefined && resolveFieldDecoder(fields[index])
-      )
-  );
-  if (toNumber.length === 0) {
+  const steps: Array<[index: number, convert: (text: string) => unknown]> = [];
+  for (const index of decimalColumns) {
+    const decoder =
+      fields[index] === undefined
+        ? undefined
+        : resolveFieldDecoder(fields[index]);
+    if (isNumericColumn(decoder)) continue;
+    steps.push([
+      index,
+      decoder?.mapFromDriverValue === String ? trimDecimal : Number,
+    ]);
+  }
+  if (steps.length === 0) {
     return;
   }
   for (const row of rows) {
-    for (const index of toNumber) {
-      const value = row[index];
-      if (typeof value === 'string') {
-        row[index] = Number(value);
-      }
+    for (const [index, convert] of steps) {
+      row[index] = mapDecimalText(row[index], convert);
     }
   }
+}
+
+function mapDecimalText(
+  value: unknown,
+  convert: (text: string) => unknown
+): unknown {
+  if (typeof value === 'string') return convert(value);
+  return Array.isArray(value)
+    ? value.map((item) => mapDecimalText(item, convert))
+    : value;
+}
+
+function trimDecimal(text: string): string {
+  return text.includes('.') ? text.replace(/\.?0+$/, '') : text;
+}
+
+/** numeric().array() columns need exact text for the items of their lists. */
+function exactDecimalsFor(fields: readonly unknown[]): true | 'lists' {
+  return fields.some((field) => {
+    const decoder = field !== undefined && resolveFieldDecoder(field);
+    return isNumericColumn(decoder) && arraySuffix(decoder as Column) !== '';
+  })
+    ? 'lists'
+    : true;
 }
 
 interface QueryParamPreparationOptions {
@@ -304,11 +367,41 @@ function prepareQueryParams({
   return preparedParams;
 }
 
+/** A `$n` parameter reference at the regex's lastIndex. */
+const PARAM_REFERENCE = /\$(\d+)/y;
+
+/** Rewrite positional parameters only in SQL, leaving quoted text and comments intact. */
+function rewriteParamReferences(
+  query: string,
+  replace: (index: number) => string
+): string {
+  let text = '';
+  let copied = 0;
+  for (let i = 0; i < query.length;) {
+    const skipped = skipQuotedOrComment(query, i);
+    if (skipped !== i) {
+      i = skipped;
+      continue;
+    }
+    if (query[i] === '$') {
+      PARAM_REFERENCE.lastIndex = i;
+      const match = PARAM_REFERENCE.exec(query);
+      if (match) {
+        text += query.slice(copied, i) + replace(Number(match[1]) - 1);
+        i += match[0].length;
+        copied = i;
+        continue;
+      }
+    }
+    i++;
+  }
+  return text + query.slice(copied);
+}
+
 /**
- * Column encoders such as `duckDbStruct` return SQL literals, because node-api
- * cannot bind those values. Drizzle inlines them when it builds a query, but
- * values filled in for `sql.placeholder()` arrive after that. Splice such
- * values into the statement text and renumber the remaining parameters.
+ * A prepared placeholder's encoder can return SQL after Drizzle has already
+ * numbered the statement's parameters. Splice the expression in once, keeping
+ * its data bound separately and shifting the following indexes accordingly.
  */
 function inlineSqlParams(
   dialect: DuckDBDialect,
@@ -320,72 +413,56 @@ function inlineSqlParams(
   params: unknown[];
   scalarParamIndexes: ReadonlySet<number> | undefined;
 } {
-  if (!params.some((param) => is(param, SQL))) {
+  if (!params.some((param) => typeof param === 'object' && is(param, SQL))) {
     return { queryString, params, scalarParamIndexes };
   }
 
-  const inlined = params.map((param) => {
-    if (!is(param, SQL)) return undefined;
-    const rendered = dialect.sqlToQuery(param);
-    if (rendered.params.length > 0) {
-      throw new Error(
-        'A sql.placeholder() value was encoded to SQL with its own parameters, which cannot be inlined. Pass the value directly instead of through a placeholder.'
-      );
-    }
-    return rendered.sql;
-  });
   const remaining: unknown[] = [];
-  const newIndexes = params.map((param, index) => {
-    if (inlined[index] !== undefined) return -1;
-    remaining.push(param);
-    return remaining.length - 1;
+  const scalars = new Set<number>();
+  const replacements = params.map((param, index) => {
+    const offset = remaining.length;
+    if (!is(param, SQL)) {
+      if (scalarParamIndexes?.has(index)) scalars.add(offset);
+      remaining.push(param);
+      return `$${offset + 1}`;
+    }
+    const rendered = dialect.sqlToQuery(param);
+    const kinds = paramKindsOf(rendered);
+    const values = bindEmptyArrays(rendered.params, kinds);
+    for (let i = 0; i < values.length; i++) {
+      if (kinds?.scalars?.has(i)) scalars.add(offset + i);
+      remaining.push(values[i]);
+    }
+    const expression =
+      offset && values.length
+        ? rewriteParamReferences(rendered.sql, (i) => `$${offset + i + 1}`)
+        : rendered.sql;
+    return `(${expression})`;
   });
 
-  let text = '';
-  for (let i = 0; i < queryString.length;) {
-    const skipped = skipQuotedOrComment(queryString, i);
-    if (skipped !== i) {
-      text += queryString.slice(i, skipped);
-      i = skipped;
-      continue;
-    }
-    const match =
-      queryString[i] === '$' ? /^\$(\d+)/.exec(queryString.slice(i)) : null;
-    if (!match) {
-      text += queryString[i];
-      i += 1;
-      continue;
-    }
-    const index = Number(match[1]) - 1;
-    const literal = inlined[index];
-    text +=
-      literal !== undefined
-        ? `(${literal})`
-        : `$${(newIndexes[index] ?? index) + 1}`;
-    i += match[0].length;
-  }
-
-  const remappedScalars = scalarParamIndexes
-    ? new Set(
-        [...scalarParamIndexes]
-          .map((index) => newIndexes[index] ?? -1)
-          .filter((index) => index >= 0)
-      )
-    : undefined;
   return {
-    queryString: text,
+    queryString: rewriteParamReferences(
+      queryString,
+      (i) => replacements[i] ?? `$${i + 1}`
+    ),
     params: remaining,
-    scalarParamIndexes: remappedScalars,
+    scalarParamIndexes: scalars,
   };
 }
 
 type QueryMode = 'arrays' | 'objects' | 'raw';
 
+type RowsMapper = (rows: unknown[]) => unknown;
+
+/** A query builder that resolves to rows, such as `db.select().from(t)`. */
+export type TypedRowsQuery<TRow> = SQLWrapper & PromiseLike<TRow[]>;
+
 interface DuckDBPreparedQueryOptions {
   rejectStringArrayLiterals: boolean;
   warnOnStringArrayLiteral?: (sql: string) => void;
-  paramKinds?: ReadonlyMap<number, ParamKind>;
+  paramKinds?: ParamKinds;
   onStatementError?: (error: unknown) => void;
+  scope?: TransactionScopeEntry;
   decimalMode?: 'number' | 'string';
   waitForTransactions: boolean;
   dateParams?: DateParamType;
@@ -401,23 +478,27 @@ export class DuckDBPreparedQuery<
     private dialect: DuckDBDialect,
     query: Query,
     private queryMode: QueryMode,
-    private rowsMapper: ((rows: unknown[]) => unknown) | undefined,
+    private rowsMapper: RowsMapper | undefined,
     logger: Logger,
     private duckOptions: DuckDBPreparedQueryOptions,
-    queryMetadata?: QueryMetadata,
-    cacheConfig?: WithCacheConfig
+    _queryMetadata?: unknown,
+    _cacheConfig?: unknown
   ) {
-    super(
-      (params) => this.run(query.sql, params ?? []),
+    // Drizzle rc.6 removed the three cache arguments after logger. This
+    // driver never installs a Drizzle cache. undefined in slot six also
+    // leaves rc.6's paramsInErrors disabled, and JS ignores trailing args.
+    const args = [
+      (params?: unknown[]) => this.run(query.sql, params ?? []),
       query,
       rowsMapper,
       queryMode,
       logger,
       undefined,
-      queryMetadata,
-      cacheConfig,
-      false
-    );
+      undefined,
+      undefined,
+      false,
+    ];
+    super(...(args as ConstructorParameters<typeof PgAsyncPreparedQuery>));
   }
 
   /**
@@ -428,22 +509,33 @@ export class DuckDBPreparedQuery<
   override async execute(
     placeholderValues: Record<string, unknown> | undefined = {}
   ): Promise<T['execute']> {
-    try {
-      return (await this.executeQuery(placeholderValues)) as T['execute'];
-    } catch (error) {
-      this.duckOptions.onStatementError?.(error);
-      throw error;
-    }
+    return runStatement(
+      this.client,
+      this.duckOptions.waitForTransactions,
+      this.duckOptions.scope,
+      () => this.executeQuery(placeholderValues),
+      this.duckOptions.onStatementError
+    ) as Promise<T['execute']>;
+  }
+
+  /** @internal The query and its row mapper, when its rows are decoded. */
+  decodedRows(): { query: Query; mapRows: RowsMapper } | undefined {
+    const mapRows = this.rowsMapper;
+    return mapRows && this.queryMode === 'arrays' && mapperFieldsOf(mapRows)
+      ? { query: this.query, mapRows }
+      : undefined;
   }
 
   private async executeQuery(
     placeholderValues: Record<string, unknown>
   ): Promise<unknown> {
     const options = this.duckOptions;
-    if (options.waitForTransactions) {
-      await waitForOpenTransaction(this.client);
+    if (this.query.params.length === 0) {
+      const params: unknown[] = [];
+      this.logger.logQuery(this.query.sql, params);
+      const rows = await this.run(this.query.sql, params);
+      return this.rowsMapper ? this.rowsMapper(rows) : rows;
     }
-    const scalarParamIndexes = getScalarParamIndexes(options.paramKinds);
     const filled = inlineSqlParams(
       this.dialect,
       this.query.sql,
@@ -451,7 +543,7 @@ export class DuckDBPreparedQuery<
         fillPlaceholders(this.query.params, placeholderValues),
         options.paramKinds
       ),
-      scalarParamIndexes
+      options.paramKinds?.scalars
     );
     const params = prepareQueryParams({
       logger: this.logger,
@@ -487,7 +579,7 @@ export class DuckDBPreparedQuery<
       queryString,
       params,
       {
-        exactDecimals: fields !== undefined,
+        exactDecimals: fields && exactDecimalsFor(fields),
         decimalMode,
         dateParams,
       }
@@ -518,11 +610,7 @@ export class DuckDBSession<
   private hasWarnedArrayLiteral = false;
   private rollbackOnly = false;
   private rollbackOnlyCause: unknown;
-  // Streams opened through a transaction session, closed when it ends.
-  private openStreams: Set<() => Promise<void>> | undefined;
-  // Set on sessions that run a transaction. DuckDB aborts the transaction when
-  // a statement fails during execution, and a later COMMIT silently rolls back.
-  private statementFailures: unknown[] | undefined;
+  private scope?: TransactionScopeEntry;
 
   constructor(
     private client: DuckDBClientLike,
@@ -541,8 +629,8 @@ export class DuckDBSession<
     mode: QueryMode,
     name: string | boolean,
     mapper?: (rows: any[]) => any,
-    queryMetadata?: QueryMetadata,
-    cacheConfig?: WithCacheConfig
+    _queryMetadata?: unknown,
+    _cacheConfig?: unknown
   ): DuckDBPreparedQuery<T> {
     void name; // DuckDB doesn't support prepared statement names but the signature must match.
     return new DuckDBPreparedQuery<T>(
@@ -558,22 +646,29 @@ export class DuckDBSession<
           ? undefined
           : this.warnOnStringArrayLiteral,
         paramKinds: paramKindsOf(query),
-        onStatementError:
-          this.statementFailures || this.waitsForTransactions()
-            ? this.recordStatementFailure
-            : undefined,
+        scope: this.scope,
         decimalMode: this.options.decimalMode,
         waitForTransactions: this.waitsForTransactions(),
         dateParams: this.options.dateParams,
-      },
-      queryMetadata,
-      cacheConfig
+      }
     );
   }
 
   /** Root sessions on one shared connection queue behind its transaction. */
   private waitsForTransactions(): boolean {
-    return !this.statementFailures && !isPool(this.client);
+    return !this.scope && !isPool(this.client);
+  }
+
+  private currentScope(): TransactionScopeEntry | undefined {
+    return (
+      this.scope ??
+      (this.waitsForTransactions() ? activeScopeEntry(this.client) : undefined)
+    );
+  }
+
+  /** @internal */
+  assertTransactionActive(): void {
+    this.scope?.assertActive();
   }
 
   override async transaction<T>(
@@ -583,16 +678,19 @@ export class DuckDBSession<
     // Reject before a connection is leased or BEGIN runs.
     assertNoTransactionConfig(config);
 
+    this.assertTransactionActive();
     if (isPool(this.client)) {
       return this.runTransaction(transaction, this.client);
     }
 
-    const client = this.client;
-    const release = await acquireTransactionSlot(client);
-    try {
-      return await runInTransactionScope(client, () =>
-        this.runTransaction(transaction)
+    if (this.currentScope()) {
+      throw new Error(
+        'A transaction is already open on this connection. Use tx.transaction() to nest a transaction.'
       );
+    }
+    const release = await acquireForTransaction(this.client);
+    try {
+      return await this.runTransaction(transaction);
     } finally {
       release();
     }
@@ -610,13 +708,8 @@ export class DuckDBSession<
       this.relations,
       this.options
     );
-    session.statementFailures = [];
-    session.openStreams = new Set();
-    const scopeEntry = pool ? undefined : activeScopeEntry(this.client);
-    if (scopeEntry) {
-      scopeEntry.recordFailure = session.recordStatementFailure;
-      scopeEntry.openStreams = session.openStreams;
-    }
+    const scope = new TransactionScopeEntry();
+    session.scope = scope;
 
     const tx = new DuckDBTransaction<TRelations>(
       this.dialect,
@@ -632,20 +725,22 @@ export class DuckDBSession<
 
       let result: T;
       try {
-        result = await transaction(tx);
-        await session.closeOpenStreams();
+        result = await runInTransactionScope(
+          pool ? undefined : this.client,
+          scope,
+          () => transaction(tx)
+        );
         if (session.isRollbackOnly()) {
           throw session.rollbackOnlyError();
         }
         await session.assertTransactionNotAborted();
       } catch (error) {
-        await session.closeOpenStreams();
         connectionClean = await session.rollbackQuietly();
         throw error;
       }
 
       try {
-        await tx.execute(sql`commit`);
+        await session.executeControl('commit');
       } catch (error) {
         // A failed COMMIT usually ends the transaction already. Roll back in
         // case it did not, but surface the commit error.
@@ -679,32 +774,34 @@ export class DuckDBSession<
     );
   };
 
-  private recordStatementFailure = (error: unknown) => {
-    if (this.statementFailures) {
-      this.statementFailures.push(error);
-    } else if (this.waitsForTransactions()) {
-      recordInTransactionScope(this.client, error);
-    }
-  };
+  // Only the driver may issue these statements after the callback closes.
+  private async executeControl(
+    statement: 'commit' | 'rollback' | 'select 1'
+  ): Promise<void> {
+    this.logger.logQuery(statement, []);
+    await executeOnClient(this.client, statement, []);
+  }
 
   /**
-   * DuckDB keeps parser and binder failures recoverable but aborts the
-   * transaction on execution failures. COMMIT then succeeds without saving
-   * anything, so probe the transaction before committing.
+   * DuckDB 1.x keeps parser, binder and catalog failures recoverable but
+   * aborts the transaction on execution failures. DuckDB 2.0 aborts it on
+   * every failure. COMMIT then succeeds without saving anything, so probe the
+   * transaction before committing.
    */
   private async assertTransactionNotAborted(): Promise<void> {
-    if (!this.statementFailures?.length) {
+    const failures = this.scope?.failures;
+    if (!failures?.length) {
       return;
     }
 
     try {
-      await this.execute(sql`select 1`);
+      await this.executeControl('select 1');
     } catch {
       const cause =
-        this.statementFailures.find(
+        failures.find(
           (error) =>
             !isSavepointSyntaxError(error) && !isTransactionAbortedError(error)
-        ) ?? this.statementFailures[0];
+        ) ?? failures[0];
       throw new Error(
         'DuckDB aborted the transaction because a statement inside it failed. No changes were committed. Rethrow the statement error, or catch it outside db.transaction(), instead of continuing the transaction.',
         { cause }
@@ -719,7 +816,7 @@ export class DuckDBSession<
    */
   private async rollbackQuietly(): Promise<boolean> {
     try {
-      await this.execute(sql`rollback`);
+      await this.executeControl('rollback');
       return true;
     } catch (error) {
       return isNoActiveTransactionError(error);
@@ -727,16 +824,13 @@ export class DuckDBSession<
   }
 
   /**
-   * A stream left open by the callback keeps the connection busy, so COMMIT
-   * and ROLLBACK would fail. Close it, and make further reads throw instead
-   * of ending early.
+   * DuckDB has no SAVEPOINT statement. Probing for one is a parser error, and
+   * from DuckDB 2.0 any failed statement aborts the open transaction, so
+   * native connections skip the probe. pg_duckdb clients speak Postgres and
+   * still probe.
    */
-  private async closeOpenStreams(): Promise<void> {
-    const streams = [...(this.openStreams ?? [])];
-    this.openStreams?.clear();
-    for (const close of streams) {
-      await close();
-    }
+  lacksSavepoints(): boolean {
+    return !isPool(this.client) && isNodeApiConnection(this.client);
   }
 
   private rollbackOnlyError(): TransactionRollbackError {
@@ -749,19 +843,63 @@ export class DuckDBSession<
     return error;
   }
 
-  private prepareQueryExecution(query: SQL): {
+  /**
+   * The query and row mapper of a query builder, or undefined for raw SQL
+   * and builders without decoded rows.
+   */
+  private decodedQuery(
+    query: SQLWrapper | string
+  ): { query: Query; mapRows: RowsMapper } | undefined {
+    const builder = query as { _prepare?: () => unknown };
+    if (typeof query === 'string' || typeof builder._prepare !== 'function') {
+      return undefined;
+    }
+    const prepared = builder._prepare();
+    return prepared instanceof DuckDBPreparedQuery
+      ? prepared.decodedRows()
+      : undefined;
+  }
+
+  private streamDecoded(
+    { query, mapRows }: { query: Query; mapRows: RowsMapper },
+    options: ExecuteInBatchesOptions
+  ): AsyncGenerator<unknown[], void, void> {
+    const decimalMode = options.decimalMode ?? this.options.decimalMode;
+    // numeric() columns decode from exact text, as in an awaited select.
+    const fields = mapperFieldsOf(mapRows) ?? [];
+    const streamOptions: StreamBatchesOptions = {
+      ...options,
+      exactDecimals: exactDecimalsFor(fields),
+    };
+    const batches = this.executeBatchesRaw(query, streamOptions);
+    return (async function* () {
+      for await (const batch of batches) {
+        const { rows, exactDecimalColumns } = batch as ExecuteArraysResult;
+        if (exactDecimalColumns && decimalMode !== 'string') {
+          restoreNonNumericDecimals(rows, fields, exactDecimalColumns);
+        }
+        const mapped = mapRows(rows);
+        yield Array.isArray(mapped) ? mapped : [mapped];
+      }
+    })();
+  }
+
+  private prepareQueryExecution(query: SQLWrapper | Query | string): {
     sql: string;
     params: unknown[];
   } {
-    const builtQuery = this.dialect.sqlToQuery(query);
+    if (typeof query === 'string') query = sql.raw(query);
+    const builtQuery = isSQLWrapper(query)
+      ? this.dialect.sqlToQuery(query.getSQL())
+      : query;
     const kinds = paramKindsOf(builtQuery);
     const params = prepareQueryParams({
       logger: this.logger,
       queryString: builtQuery.sql,
-      params: bindEmptyArrays(builtQuery.params, kinds),
+      params: bindEmptyArrays(fillPlaceholders(builtQuery.params, {}), kinds),
       rejectStringArrayLiterals: this.rejectStringArrayLiterals,
       warnOnStringArrayLiteral: this.warnOnStringArrayLiteral,
-      scalarParamIndexes: getScalarParamIndexes(kinds),
+      scalarParamIndexes: kinds?.scalars,
     });
     return { sql: builtQuery.sql, params };
   }
@@ -770,19 +908,25 @@ export class DuckDBSession<
     stream: AsyncGenerator<T, void, void>
   ): AsyncGenerator<T, void, void> {
     const session = this;
-    const openStreams =
-      this.openStreams ??
-      (this.waitsForTransactions()
-        ? activeScopeEntry(this.client)?.openStreams
-        : undefined);
-    let endedWithTransaction = false;
-    const close = async () => {
-      endedWithTransaction = true;
-      await stream.return(undefined);
-    };
-    openStreams?.add(close);
-
+    const owner = this.currentScope();
     return (async function* () {
+      // A stream created on db before BEGIN can first acquire its connection
+      // inside the callback. Track it in the transaction that actually reads it.
+      const scope = owner ?? session.currentScope();
+      scope?.assertActive();
+      if (!scope && session.waitsForTransactions()) {
+        // Wait for earlier statements, then let the native streaming marker
+        // reject interleaved operations. Holding the turn across yield would
+        // deadlock a query issued from the loop body.
+        const release = await acquireForTransaction(session.client);
+        release();
+      }
+      let endedWithTransaction = false;
+      const close = async () => {
+        endedWithTransaction = true;
+        await stream.return(undefined);
+      };
+      scope?.openStreams.add(close);
       try {
         yield* stream;
         if (endedWithTransaction) {
@@ -791,157 +935,172 @@ export class DuckDBSession<
           );
         }
       } catch (error) {
-        if (!endedWithTransaction) {
-          session.recordStatementFailure(error);
-        }
+        if (!endedWithTransaction) scope?.failures.push(error);
         throw error;
       } finally {
-        openStreams?.delete(close);
+        scope?.openStreams.delete(close);
       }
     })();
   }
 
-  private afterOpenTransaction<T>(
-    stream: AsyncGenerator<T, void, void>
-  ): AsyncGenerator<T, void, void> {
-    if (!this.waitsForTransactions()) {
-      return stream;
-    }
-    const client = this.client;
-    return (async function* () {
-      await waitForOpenTransaction(client);
-      yield* stream;
-    })();
-  }
-
+  executeBatches<TRow>(
+    query: TypedRowsQuery<TRow>,
+    options?: ExecuteInBatchesOptions
+  ): AsyncGenerator<TRow[], void, void>;
   executeBatches<T extends RowData = RowData>(
-    query: SQL,
+    query: SQLWrapper | string,
+    options?: ExecuteInBatchesOptions
+  ): AsyncGenerator<GenericRowData<T>[], void, void>;
+  executeBatches(
+    query: SQLWrapper | string,
     options: ExecuteInBatchesOptions = {}
-  ): AsyncGenerator<GenericRowData<T>[], void, void> {
+  ): AsyncGenerator<unknown[], void, void> {
+    const decoded = this.decodedQuery(query);
+    if (decoded) return this.streamDecoded(decoded, options);
     const { sql: queryString, params } = this.prepareQueryExecution(query);
 
     return this.trackStreamFailures(
-      this.afterOpenTransaction(
-        executeInBatches(this.client, queryString, params, {
-          decimalMode: this.options.decimalMode,
-          dateParams: this.options.dateParams,
-          ...options,
-        })
-      )
-    ) as AsyncGenerator<GenericRowData<T>[], void, void>;
+      executeInBatches(this.client, queryString, params, {
+        decimalMode: this.options.decimalMode,
+        dateParams: this.options.dateParams,
+        ...options,
+      })
+    );
   }
 
   executeBatchesRaw(
-    query: SQL,
+    query: SQLWrapper | Query | string,
     options: ExecuteInBatchesOptions = {}
   ): AsyncGenerator<ExecuteBatchesRawChunk, void, void> {
     const { sql: queryString, params } = this.prepareQueryExecution(query);
     return this.trackStreamFailures(
-      this.afterOpenTransaction(
-        executeInBatchesRaw(this.client, queryString, params, {
-          decimalMode: this.options.decimalMode,
-          dateParams: this.options.dateParams,
-          ...options,
-        })
-      )
+      executeInBatchesRaw(this.client, queryString, params, {
+        decimalMode: this.options.decimalMode,
+        dateParams: this.options.dateParams,
+        ...options,
+      })
     );
   }
 
-  async executeArrow(query: SQL): Promise<unknown> {
+  async executeArrow(query: SQLWrapper | string): Promise<unknown> {
     const { sql: queryString, params } = this.prepareQueryExecution(query);
-    if (this.waitsForTransactions()) {
-      await waitForOpenTransaction(this.client);
-    }
-    try {
-      return await executeArrowOnClient(this.client, queryString, params, {
-        decimalMode: this.options.decimalMode,
-        dateParams: this.options.dateParams,
-      });
-    } catch (error) {
-      this.recordStatementFailure(error);
-      throw error;
-    }
+    return runStatement(
+      this.client,
+      this.waitsForTransactions(),
+      this.scope,
+      () =>
+        executeArrowOnClient(this.client, queryString, params, {
+          decimalMode: this.options.decimalMode,
+          dateParams: this.options.dateParams,
+        })
+    );
   }
 
   /**
    * Append rows with DuckDB's appender, which is much faster than a
-   * multi-row INSERT. Returns the number of rows appended.
+   * multi-row INSERT. Returns the number of rows appended. Either every row is
+   * appended or none is.
    */
   async appendRows(
     table: PgTable,
     rows: readonly Record<string, unknown>[]
   ): Promise<number> {
+    if (!Array.isArray(rows)) {
+      throw new TypeError(
+        'appendRows() takes an array of rows. Wrap a single row in [].'
+      );
+    }
     if (rows.length === 0) {
       return 0;
     }
-    const { name, schema, columns } = getTableConfig(table);
-    // Row objects use the table's property keys, as db.insert() does.
-    const keyOf = new Map<PgColumn, string>();
-    for (const [key, column] of Object.entries(
-      table as unknown as Record<string, PgColumn>
-    )) {
-      keyOf.set(column, key);
+    const name = getTableName(table);
+    const schema = getTableSchema(table);
+    // Read column keys without constructing unrelated indexes and constraints.
+    const byName = new Map<string, { column: PgColumn; key: string }>();
+    for (const [key, column] of Object.entries(getTableColumns(table))) {
+      byName.set(column.name, { column, key });
     }
-    const byName = new Map(columns.map((column) => [column.name, column]));
 
-    if (this.waitsForTransactions()) {
-      await waitForOpenTransaction(this.client);
+    // The appender commits each full buffer by itself, so a later failure
+    // would leave the first rows in the table.
+    if (rows.length > APPENDER_BUFFER_ROWS && !(await this.inTransaction())) {
+      return this.transaction((tx) => tx.appendRows(table, rows as never));
     }
-    try {
-      return await appendRowsOnClient(
-        this.client,
-        { table: name, schema },
-        rows.length,
-        (columnNames) => {
-          const known = new Set(columnNames);
-          for (const column of columns) {
-            if (!known.has(column.name)) {
-              throw new Error(
-                `appendRows(): column "${column.name}" is not a column of table "${name}".`
-              );
-            }
-          }
-          const plan = columnNames.map((columnName) => {
-            const column = byName.get(columnName);
-            return column
-              ? { column, key: keyOf.get(column) ?? column.name }
-              : undefined;
-          });
-          return (rowIndex, columnIndex) => {
-            const entry = plan[columnIndex];
-            // Columns the Drizzle table does not declare take their default.
-            if (!entry) return APPEND_DEFAULT;
-            const { column, key } = entry;
-            let value = (rows[rowIndex] as Record<string, unknown>)[key];
-            if (value === undefined) {
-              if (column.defaultFn !== undefined) {
-                value = column.defaultFn();
-              } else if (column.onUpdateFn !== undefined) {
-                value = column.onUpdateFn();
-              } else {
-                return APPEND_DEFAULT;
+
+    return runStatement(
+      this.client,
+      this.waitsForTransactions(),
+      this.scope,
+      () =>
+        appendRowsOnClient(
+          this.client,
+          { table: name, schema },
+          rows.length,
+          (columnNames) => {
+            const known = new Set(columnNames);
+            for (const columnName of byName.keys()) {
+              if (!known.has(columnName)) {
+                throw new Error(
+                  `appendRows(): column "${columnName}" is not a column of table "${name}".`
+                );
               }
             }
-            if (value === null) return null;
-            if (is(value, SQL)) {
-              throw new Error(
-                `appendRows(): column "${column.name}" got a SQL expression, which the appender cannot evaluate. Use db.insert() for such rows.`
-              );
-            }
-            const driverValue = column.mapToDriverValue(value);
-            if (is(driverValue, SQL)) {
-              throw new Error(
-                `appendRows(): column "${column.name}" encodes this value as a SQL literal (a struct, union, empty list, or a list of objects or blobs), which the appender cannot take. Use db.insert() for such rows.`
-              );
-            }
-            return driverValue;
-          };
-        }
-      );
-    } catch (error) {
-      this.recordStatementFailure(error);
-      throw error;
-    }
+            const plan = columnNames.map((columnName) =>
+              byName.get(columnName)
+            );
+            return (rowIndex, columnIndex) => {
+              const entry = plan[columnIndex];
+              // Columns the Drizzle table does not declare take their default.
+              if (!entry) return APPEND_DEFAULT;
+              const { column, key } = entry;
+              const row = rows[rowIndex]!;
+              let value = Object.hasOwn(row, key) ? row[key] : undefined;
+              if (value === undefined) {
+                if (column.defaultFn !== undefined) {
+                  value = column.defaultFn();
+                } else if (
+                  column.default === undefined &&
+                  column.onUpdateFn !== undefined
+                ) {
+                  value = column.onUpdateFn();
+                } else {
+                  return APPEND_DEFAULT;
+                }
+              }
+              if (value === null) return null;
+              if (typeof value === 'object' && is(value, SQL)) {
+                throw new Error(
+                  `appendRows(): column "${column.name}" got a SQL expression, which the appender cannot evaluate. Use db.insert() for such rows.`
+                );
+              }
+              const driverValue = column.mapToDriverValue(value);
+              if (typeof driverValue === 'object' && is(driverValue, SQL)) {
+                const appendValue = appendValueOf(driverValue);
+                if (appendValue !== undefined) return appendValue;
+                throw new Error(
+                  `appendRows(): column "${column.name}" encodes this value as a SQL literal (a struct, union, variant, or a list of objects or blobs), which the appender cannot take. Use db.insert() for such rows.`
+                );
+              }
+              return driverValue;
+            };
+          }
+        )
+    );
+  }
+
+  /**
+   * Whether statements on this session run in a transaction, including one
+   * the caller opened with a raw BEGIN. DuckDB numbers transactions, so two
+   * statements share a number only inside one. A second BEGIN would fail, and
+   * from DuckDB 2.0 a failed statement aborts the open transaction.
+   */
+  private async inTransaction(): Promise<boolean> {
+    if (this.currentScope()) return true;
+    if (isPool(this.client) || !isNodeApiConnection(this.client)) return false;
+    const current = () =>
+      executeOnClient(this.client, 'select txid_current() as id', []);
+    const [[first], [second]] = [await current(), await current()];
+    return first?.id === second?.id;
   }
 
   markRollbackOnly(cause?: unknown): void {
@@ -1047,21 +1206,32 @@ export class DuckDBTransaction<
     assertNoTransactionConfig(config);
   }
 
+  /** Stream a query inside this transaction. See `db.executeBatches()`. */
+  executeBatches<TRow>(
+    query: TypedRowsQuery<TRow>,
+    options?: ExecuteInBatchesOptions
+  ): AsyncGenerator<TRow[], void, void>;
   executeBatches<T extends RowData = RowData>(
-    query: SQL,
+    query: SQLWrapper | string,
+    options?: ExecuteInBatchesOptions
+  ): AsyncGenerator<GenericRowData<T>[], void, void>;
+  executeBatches(
+    query: SQLWrapper | string,
     options: ExecuteInBatchesOptions = {}
-  ): AsyncGenerator<GenericRowData<T>[], void, void> {
-    return this.getInternals().session.executeBatches<T>(query, options);
+  ): AsyncGenerator<unknown[], void, void> {
+    return this.getInternals().session.executeBatches(query, options);
   }
 
+  /** Stream positional rows. See `db.executeBatchesRaw()`. */
   executeBatchesRaw(
-    query: SQL,
+    query: SQLWrapper | string,
     options: ExecuteInBatchesOptions = {}
   ): AsyncGenerator<ExecuteBatchesRawChunk, void, void> {
     return this.getInternals().session.executeBatchesRaw(query, options);
   }
 
-  executeArrow(query: SQL): Promise<unknown> {
+  /** Read a result as columns. See `db.executeArrow()`. */
+  executeArrow(query: SQLWrapper | string): Promise<unknown> {
     return this.getInternals().session.executeArrow(query);
   }
 
@@ -1077,6 +1247,7 @@ export class DuckDBTransaction<
     transaction: (tx: DuckDBTransaction<TRelations>) => Promise<T>
   ): Promise<T> {
     const internals = this.getInternals();
+    internals.session.assertTransactionActive();
     const savepoint = `drizzle_savepoint_${this.nestedIndex + 1}`;
     const savepointSql = sql.raw(`savepoint ${savepoint}`);
     const releaseSql = sql.raw(`release savepoint ${savepoint}`);
@@ -1090,7 +1261,10 @@ export class DuckDBTransaction<
     );
 
     // Check dialect-level savepoint support (per-instance, not global)
-    if (internals.dialect.areSavepointsUnsupported()) {
+    if (
+      internals.session.lacksSavepoints() ||
+      internals.dialect.areSavepointsUnsupported()
+    ) {
       return this.runNestedWithoutSavepoint(transaction, nestedTx);
     }
 
@@ -1125,16 +1299,21 @@ export class DuckDBTransaction<
     }
   }
 
-  private runNestedWithoutSavepoint<T>(
+  private async runNestedWithoutSavepoint<T>(
     transaction: (tx: DuckDBTransaction<TRelations>) => Promise<T>,
     nestedTx: DuckDBTransaction<TRelations>
   ): Promise<T> {
-    return transaction(nestedTx).catch((error) => {
+    try {
+      return await transaction(nestedTx);
+    } catch (error) {
       this.markRollbackOnly(error);
       throw error;
-    });
+    }
   }
 }
+
+/** Rows DuckDB's appender buffers before it writes them to the table. */
+const APPENDER_BUFFER_ROWS = 204_800;
 
 export type GenericRowData<T extends RowData = RowData> = T;
 

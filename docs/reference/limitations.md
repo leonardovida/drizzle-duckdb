@@ -19,19 +19,19 @@ This page documents known differences between Drizzle DuckDB and Drizzle's stand
 | Subqueries                           | Full    | Fields are qualified by the subquery alias                                                                                                         |
 | CTEs (WITH clauses)                  | Full    | Fields are qualified by the CTE name                                                                                                               |
 | Aggregations                         | Full    |                                                                                                                                                    |
-| Transactions                         | Partial | No savepoints in current 1.4.x/1.5.x builds (driver probes once, then falls back). Transaction config rejects                                      |
+| Transactions                         | Partial | No savepoints in DuckDB 1.x or 2.0 (nested calls reuse the outer transaction). Transaction config rejects                                          |
 | Concurrent queries                   | Partial | One query per connection. Use pooling for parallelism                                                                                              |
 | Prepared statements                  | Partial | Prepared on every run. No statement cache and no named statements                                                                                  |
 | JSON/JSONB columns                   | None    | Use `duckDbJson()` instead                                                                                                                         |
 | `VARIANT` / `GEOMETRY` raw JS values | Partial | `VARIANT` materializes with `@duckdb/node-api@1.5.4-r.1` and newer. Project geometry with `ST_AsText(...)` or `ST_AsWKB(...)` for portable output. |
 | Streaming results                    | Partial | Default materialized. Use `executeBatches()` for chunks                                                                                            |
-| Relational queries                   | Full    | With schema configuration                                                                                                                          |
+| Relational queries                   | Full    | With `relations` configuration (`defineRelations()`)                                                                                               |
 
 ## Transactions
 
 ### No Savepoint Support
 
-DuckDB 1.4.x and 1.5.x currently reject `SAVEPOINT`, which means nested transactions behave differently. The driver attempts a savepoint once per dialect instance. After a syntax error, it marks savepoints unsupported and reuses the outer transaction for nested calls.
+DuckDB 1.x and 2.0 reject `SAVEPOINT`, which means nested transactions behave differently. On a DuckDB connection the driver reuses the outer transaction for nested calls without sending `SAVEPOINT`, since on DuckDB 2.0 the failed statement would abort the outer transaction. pg_duckdb clients speak Postgres, so there the driver tries a savepoint once per dialect instance and falls back after a syntax error.
 
 ```typescript
 // In Postgres: inner rollback only affects inner transaction
@@ -50,7 +50,7 @@ await db.transaction(async (tx) => {
 
 **Workaround:** Structure your code to avoid nested transactions, or handle rollback logic at the outer level. When a nested call fails, the driver marks the outer transaction for rollback.
 
-DuckDB also aborts the whole transaction when any statement fails. Catching the error does not keep earlier writes. Validate before writing, or run the risky write in its own `db.transaction()`. If a failed statement was caught inside the callback, `db.transaction()` rejects with `DuckDB aborted the transaction because a statement inside it failed. No changes were committed. ...` and the statement error as `cause`. Parser and catalog errors do not abort the transaction.
+DuckDB also aborts the whole transaction when any statement fails. Catching the error does not keep earlier writes. Validate before writing, or run the risky write in its own `db.transaction()`. If a failed statement was caught inside the callback, `db.transaction()` rejects with `DuckDB aborted the transaction because a statement inside it failed. No changes were committed. ...` and the statement error as `cause`. DuckDB 1.x keeps the transaction open after parser, binder and catalog errors. DuckDB 2.0 aborts it on every failed statement.
 
 ### Transaction Config Is Not Supported
 
@@ -72,7 +72,7 @@ await db.execute(sql`
 `);
 ```
 
-This driver does not provide first-class column helpers for raw `VARIANT` or `GEOMETRY` values yet.
+Use [duckDbVariant()]({{ '/api/columns' | relative_url }}#variant) for native `VARIANT` values. There is no dedicated `GEOMETRY` builder.
 
 If a result column has a type the installed `@duckdb/node-api` cannot convert, the query throws `DuckDB returned a column type that @duckdb/node-api cannot materialize to JavaScript ...` with the column names. Cast or project those columns as shown above.
 
@@ -80,7 +80,7 @@ If a result column has a type the installed `@duckdb/node-api` cannot convert, t
 
 A `numeric()` column returns the exact DECIMAL value as a string, as node-postgres does for NUMERIC. `numeric('amount', { precision: 38, scale: 10 })` keeps all 38 digits.
 
-By default, other DECIMAL results use JavaScript numbers, which lose precision beyond about 15 significant digits. Set `decimalMode: 'string'` when creating the driver to preserve DECIMAL values in raw queries, nested lists, structs and maps, streaming and columnar reads. Relational queries build nested rows as DuckDB structs and lists, so numeric columns stay exact in nested relations and DECIMAL extras follow `decimalMode` there as well. SQL expressions returning DECIMAL use strings too, so their TypeScript annotations should reflect that policy. Explicit `mapWith(Number)`, numeric-mode columns and Number-based aggregate helpers still convert to a number. Numbers embedded in JSON require explicit casts, since JSON serialization cannot recover precision. Third-party Arrow providers control their own output conversion.
+By default, other DECIMAL results use JavaScript numbers, which lose precision beyond about 15 significant digits. Set `decimalMode: 'string'` when creating the driver to preserve DECIMAL values in raw queries, nested lists, structs and maps, streaming and columnar reads. Relational queries build nested rows as DuckDB structs and lists, so numeric columns stay exact in nested relations and DECIMAL extras follow `decimalMode` there as well. SQL expressions returning DECIMAL use strings too, so their TypeScript annotations should reflect that policy. Drizzle's `sum()` and `avg()` return strings and keep every digit DuckDB computes in either mode. Explicit `mapWith(Number)`, numeric-mode columns and Number-based aggregate helpers still convert to a number. Numbers embedded in JSON require explicit casts, since JSON serialization cannot recover precision. Third-party Arrow providers control their own output conversion.
 
 For a single expression, cast to `VARCHAR` in SQL:
 
@@ -135,10 +135,9 @@ All query results are fully materialized in memory by default.
 Use `db.executeBatches()` to process rows in chunks without holding the entire result set:
 
 ```typescript
-for await (const chunk of db.executeBatches(
-  sql`select * from ${users} order by ${users.id}`,
-  { rowsPerChunk: 50_000 } // default: 100_000
-)) {
+const query = db.select().from(users).orderBy(users.id);
+// rowsPerChunk defaults to 100_000
+for await (const chunk of db.executeBatches(query, { rowsPerChunk: 50_000 })) {
   // handle each chunk of rows
 }
 ```
@@ -149,7 +148,7 @@ While an `executeBatches()` loop is open, its connection cannot run other querie
 
 ### Result Value Types
 
-Each result column is converted on its own. `TIMESTAMP_NS`, `TIME WITH TIME ZONE` and `TIME_NS` columns come back as DuckDB's text, which keeps precision a JavaScript value would lose. Other columns keep their JavaScript values, whatever else the query selects: `BLOB` is a `Buffer`, `BIGINT`, `HUGEINT` and `UBIGINT` are `bigint`, and `DATE` is a `Date`.
+Each result column is converted on its own. Top-level `TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `TIME WITH TIME ZONE` and `TIME_NS` columns come back as DuckDB text to preserve precision. Other columns keep their JavaScript values. For example, `BIGINT`, `HUGEINT` and `UBIGINT` are `bigint`, and a finite `DATE` is a `Date`. Nested timestamps still use JavaScript dates.
 
 Raw `db.execute()` results use `@duckdb/node-api` values directly. `COUNT(*)` and `SUM` of an integer column return a `bigint`, `TIME` returns microseconds as a `bigint`, and `INTERVAL` returns `{ months, days, micros }`. Columns selected through the query builder or relational queries use their column's decoder, for example `duckDbInterval()` and `interval()` from `drizzle-orm/pg-core` return interval text such as `'1 day 02:00:00'`.
 
@@ -180,6 +179,8 @@ DuckDB executes a single query at a time per connection. Without pooling, concur
 ## DuckLake Limitations
 
 DuckLake supports `NOT NULL` constraints only. Primary keys, foreign keys, unique constraints, check constraints, and indexes are not supported. Avoid relying on those features when using DuckLake catalogs.
+
+DuckLake tables also reject `.returning()` on inserts, updates and deletes, and `onConflictDoUpdate()` needs a key they cannot have. Select the rows again after the write, and use `MERGE INTO` through `db.execute()` for upserts.
 
 ## Date/Time Handling
 
@@ -275,6 +276,23 @@ Postgres lets you use a `generate_series` alias as a column. DuckDB treats the a
 
 A bare select item keeps its output name, so the result key is still `gs`.
 
+### Limits in Subqueries
+
+DuckDB rejects a bound `LIMIT` or `OFFSET` in a correlated subquery. The driver writes the count as a number in any select that is part of another query, such as `exists()`, a scalar field or a lateral join. The outermost query keeps its `$n` parameters. A `sql.placeholder()` count must be a non-negative integer.
+
+### Returning From UPDATE ... FROM
+
+DuckDB can only return columns of the updated table. Drizzle's `.returning()` without fields also lists the tables in `.from()`, which fails with `Referenced table "..." not found`. Name the fields instead:
+
+```typescript
+await db
+  .update(users)
+  .set({ city: cities.name })
+  .from(cities)
+  .where(eq(users.cityId, cities.id))
+  .returning({ id: users.id, city: users.city });
+```
+
 ### WITH Inside Set Operations
 
 Drizzle can emit a `WITH` clause inside each arm of a `UNION`, `INTERSECT` or `EXCEPT`. DuckDB 1.4 has a binder bug for that shape, so the driver moves the arm CTEs into one top-level `WITH` when their names do not collide. The merged `WITH` is `RECURSIVE` when any arm uses `WITH RECURSIVE`. The driver leaves the SQL unchanged when an arm has its own `ORDER BY`, `LIMIT` or `OFFSET`, when a CTE name matches a table that another arm reads, or when a merged `RECURSIVE` would make a plain CTE read itself.
@@ -309,7 +327,7 @@ Stock drizzle-orm references an aliased field of a subquery or CTE by its bare a
 
 Subqueries (`.as()`), CTEs (`$with`) and views built with this driver expose their fields qualified by the subquery alias, so the ON clause becomes `"users"."id" = "sq"."id"`.
 
-For hand-written SQL, the driver also qualifies bare column references in JOIN ON clauses:
+When `qualifyRawJoinColumns: true` is enabled, the driver also qualifies bare column references in hand-written SQL JOIN ON clauses:
 
 ```sql
 -- Before: ... FROM "users" LEFT JOIN "cte" ON "users"."id" = "id"
@@ -390,7 +408,7 @@ for await (const chunk of db.executeBatches(
 - The `DRIZZLE_DUCKDB_FORCE_LITERAL_TIMESTAMPS` environment variable is set to any non-empty value other than `0`
 - The column sets `bindMode: 'literal'`
 
-`bindMode: 'bind'` forces native binding, including on Bun and when the environment variable is set. Columns with `duckDbType` set to `TIMESTAMP_S`, `TIMESTAMP_MS` or `TIMESTAMP_NS` always use literals.
+`bindMode: 'bind'` forces native binding, including on Bun and when the environment variable is set. Columns with `duckDbType` set to `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` or `TIMESTAMPTZ_NS` always use literals.
 
 Both paths store the same value. Strings without an offset are UTC, and a naive `TIMESTAMP` string with an offset is converted to UTC, whatever the session `TimeZone`.
 
@@ -417,26 +435,26 @@ A JavaScript array written directly into a `sql` template, as in ``sql`${[1, 2]}
 
 Some column types use SQL literals or plain string binding rather than native DuckDB values:
 
-- **`duckDbStruct`**: uses `struct_pack(...)` SQL literals to handle nested arrays correctly (empty arrays need type hints that native binding doesn't provide)
+- **`duckDbStruct`**: uses `struct_pack(...)` SQL literals so nested values take the declared field types. Fields missing from the value are stored as `NULL`
 - **`duckDbDate`, `duckDbTime`, `duckDbInterval`**: bind the value you pass without conversion, and DuckDB casts it to the column type
 
 The following column types use native DuckDB value bindings:
 
-- **`duckDbList`**: uses `DuckDBListValue` for native array binding. Empty lists, lists of structs or `Buffer` values, and lists whose inner lists are all empty are sent as typed literals such as `[]::VARCHAR[]`
+- **`duckDbList`**: uses `DuckDBListValue` for native array binding. Empty lists bind natively too. Lists of structs or `Buffer` values are sent as typed literals
 - **`duckDbArray`**: uses `DuckDBArrayValue` for native array binding. The same values as for `duckDbList` are sent as typed literals
-- **`duckDbMap`**: uses `DuckDBMapValue` for native map binding. Empty maps, and maps with struct, `Buffer` or empty list values, use a `map(...)` SQL literal
+- **`duckDbMap`**: uses `DuckDBMapValue` for native map binding. Empty maps, and maps with struct or `Buffer` values, use a `map(...)` SQL literal
 - **`duckDbBlob`**: uses `DuckDBBlobValue` for native binary binding
 - **`duckDbJson`**: uses native string binding with delayed `JSON.stringify()`
 
 ## Workarounds Summary
 
-| Limitation               | Workaround                                  |
-| ------------------------ | ------------------------------------------- |
-| No savepoints            | Avoid nested transactions                   |
-| No JSON/JSONB            | Use `duckDbJson()`                          |
-| No cursor streaming      | Use `executeBatches()` or pagination        |
-| String array warnings    | Use native arrays or DuckDB helpers         |
-| Default schema is `main` | Explicitly use `pgSchema('main')` if needed |
-| CTE join ambiguity       | Automatic (or use different column names)   |
-| DECIMAL precision        | Use `numeric()` or cast to `VARCHAR` in SQL |
-| Transaction config       | Remove it. DuckDB ignores it                |
+| Limitation               | Workaround                                                    |
+| ------------------------ | ------------------------------------------------------------- |
+| No savepoints            | Avoid nested transactions                                     |
+| No JSON/JSONB            | Use `duckDbJson()`                                            |
+| No cursor streaming      | Use `executeBatches()` or pagination                          |
+| String array warnings    | Use native arrays or DuckDB helpers                           |
+| Default schema is `main` | Explicitly use `pgSchema('main')` if needed                   |
+| CTE join ambiguity       | Automatic (or use different column names)                     |
+| DECIMAL precision        | Use `numeric()` or cast to `VARCHAR` in SQL                   |
+| Transaction config       | Remove it. DuckDB has no `SET TRANSACTION`, so config rejects |

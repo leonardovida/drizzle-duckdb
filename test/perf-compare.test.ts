@@ -16,7 +16,6 @@ import {
 import {
   buildVitestArgs,
   parseArgs as parseRunArgs,
-  toActionRows,
 } from '../scripts/run-perf.ts';
 
 const tempDirs: string[] = [];
@@ -47,6 +46,26 @@ describe('compare-perf', () => {
     expect(rows).toEqual([
       { name: 'scan', opsPerSecond: 100, relativeMargin: 1.5 },
     ]);
+  });
+
+  test('reads saved Vitest groups, ignoring skipped benchmarks and rejecting duplicates', () => {
+    const scan = { benchmarks: [{ name: 'scan', hz: 100, rme: 1.5 }] };
+    const skipped = { benchmarks: [{ name: 'skipped' }] };
+    const lookup = { benchmarks: [{ name: 'lookup', hz: 800 }] };
+    expect(
+      normalizePerfFile({
+        files: [{ groups: [scan, skipped] }, { groups: [lookup] }],
+      })
+    ).toEqual([
+      { name: 'scan', opsPerSecond: 100, relativeMargin: 1.5 },
+      { name: 'lookup', opsPerSecond: 800, relativeMargin: 0 },
+    ]);
+    expect(() =>
+      normalizePerfFile({ files: [{ groups: [scan, scan] }] })
+    ).toThrow(/duplicate/i);
+    expect(() => normalizePerfFile({ files: [{ groups: [skipped] }] })).toThrow(
+      /no measurements/
+    );
   });
 
   test('loads current and legacy files from disk', async () => {
@@ -264,11 +283,21 @@ describe('run-perf', () => {
       ],
     };
 
-    expect(toActionRows(report)).toEqual([
-      { name: 'lookup', unit: 'ops/s', value: 2000, range: 1.5 },
-      { name: 'scan', unit: 'ops/s', value: 250, range: 2 },
+    expect(normalizePerfFile(report)).toEqual([
+      { name: 'scan', opsPerSecond: 250, relativeMargin: 2 },
+      { name: 'lookup', opsPerSecond: 2000, relativeMargin: 1.5 },
     ]);
-    expect(toActionRows({})).toEqual([]);
+    expect(() => normalizePerfFile({ testResults: [] })).toThrow(
+      /no measurements/
+    );
+    const broken = { ...task('broken', 1, 1), latency: undefined };
+    expect(() =>
+      normalizePerfFile({
+        testResults: [
+          { assertionResults: [{ benchmarks: [{ tasks: [broken] }] }] },
+        ],
+      })
+    ).toThrow(/Invalid measurement/);
   });
 
   test('parses benchmark output and filters separately', () => {

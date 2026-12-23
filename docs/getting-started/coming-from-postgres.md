@@ -11,17 +11,17 @@ If you already use Drizzle with Postgres, this page covers what changes when you
 
 ## Key Differences
 
-| Feature                  | Drizzle Postgres      | Drizzle DuckDB                                                                                       |
-| ------------------------ | --------------------- | ---------------------------------------------------------------------------------------------------- |
-| JSON columns             | `json()`, `jsonb()`   | `duckDbJson()` only                                                                                  |
-| Nested transactions      | `SAVEPOINT` supported | DuckDB 1.4.x and 1.5.x have no savepoints. The driver probes once, then reuses the outer transaction |
-| Array operators          | `@>`, `<@`, `&&`      | Supported natively, or use helpers                                                                   |
-| Default schema           | `public`              | `main`                                                                                               |
-| Serial columns           | `SERIAL` type         | Sequence + `nextval()`                                                                               |
-| Result streaming         | Supported             | Chunked reads via `executeBatches()`, no cursor API                                                  |
-| Prepared statement cache | Yes                   | No. Statements are prepared on every run                                                             |
-| `numeric()` columns      | Exact strings         | Exact strings. Raw SQL results return DECIMAL as numbers                                             |
-| Raw `COUNT(*)`           | String                | `bigint`. Use `countN()` or Drizzle's `count()` for a number                                         |
+| Feature                  | Drizzle Postgres      | Drizzle DuckDB                                                                 |
+| ------------------------ | --------------------- | ------------------------------------------------------------------------------ |
+| JSON columns             | `json()`, `jsonb()`   | `duckDbJson()` only                                                            |
+| Nested transactions      | `SAVEPOINT` supported | DuckDB 1.x and 2.0 have no savepoints. The driver reuses the outer transaction |
+| Array operators          | `@>`, `<@`, `&&`      | Supported natively, or use helpers                                             |
+| Default schema           | `public`              | `main`                                                                         |
+| Serial columns           | `SERIAL` type         | Sequence + `nextval()`                                                         |
+| Result streaming         | Supported             | Chunked reads via `executeBatches()`, no cursor API                            |
+| Prepared statement cache | Yes                   | No. Statements are prepared on every run                                       |
+| `numeric()` columns      | Exact strings         | Exact strings. Raw SQL results return DECIMAL as numbers                       |
+| Raw `COUNT(*)`           | String                | `bigint`. Use `countN()` or Drizzle's `count()` for a number                   |
 
 ## Required Changes
 
@@ -139,9 +139,9 @@ const users = pgTable('users', {
 
 ## Transaction Behavior
 
-### No Savepoints (driver auto-detects)
+### No Savepoints
 
-DuckDB 1.4.x and 1.5.x currently reject `SAVEPOINT`. The driver will try once, mark it unsupported if the backend errors, and then reuse the outer transaction for all nested calls:
+DuckDB 1.x and 2.0 reject `SAVEPOINT`. The driver reuses the outer transaction for all nested calls. Only pg_duckdb clients, which speak Postgres, get a real savepoint:
 
 ```typescript
 // This behaves DIFFERENTLY than Postgres!

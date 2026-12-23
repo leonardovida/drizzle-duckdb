@@ -200,7 +200,7 @@ import { olap, sumN } from '@duckdbfan/drizzle-duckdb';
 
 const rows = await olap(db)
   .from(orders)
-  .groupBy([orders.region])
+  .groupBy({ region: orders.region })
   .selectNonAggregates(
     { sampleCustomer: orders.customerId },
     { anyValue: true }
@@ -211,6 +211,7 @@ const rows = await olap(db)
   })
   .orderBy(orders.region)
   .run();
+// { region: string; sampleCustomer: ...; revenue: number; units: number }[]
 ```
 
 ## Common Table Expressions (CTEs)
@@ -221,7 +222,7 @@ const regionalSales = db.$with('regional_sales').as(
   db
     .select({
       region: orders.region,
-      totalSales: sum(orders.total).as('total_sales'),
+      totalSales: sumN(orders.total).as('total_sales'),
     })
     .from(orders)
     .groupBy(orders.region)

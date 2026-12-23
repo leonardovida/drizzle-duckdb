@@ -7,7 +7,67 @@ nav_order: 4
 
 # Troubleshooting
 
-This guide covers common issues and their solutions when using Drizzle DuckDB.
+Search this page for a part of the error message. Each entry gives the symptom, the cause and the fix.
+
+## Connecting
+
+### "drizzle() needs a path, a config or a client"
+
+**Symptom**: `drizzle()` throws this error, or `drizzle() needs a database path, but connection.path is undefined`.
+
+**Cause**: The argument is `undefined`, or a config without `connection.path` or `client`.
+
+**Solution**: Use one of these forms:
+
+```typescript
+const memory = await drizzle(':memory:');
+const file = await drizzle('./app.duckdb');
+const cloud = await drizzle({ connection: { path: 'md:', options } });
+const wrapped = drizzle(await instance.connect());
+```
+
+### "drizzle() received a DuckDBInstance, which cannot run queries"
+
+**Cause**: Queries run on a connection, not on the instance.
+
+**Solution**: Pass `await instance.connect()`, or `createDuckDBConnectionPool(instance)` for a pool.
+
+### "DuckDB option "motherduck_token" is undefined"
+
+**Cause**: The environment variable is not set in the process that opens the database. The error names any instance option whose value is `undefined` or `null`.
+
+**Solution**: Set the variable, or load your `.env` file before calling `drizzle()`.
+
+### "Could not set lock on file"
+
+**Symptom**: Opening a file fails with `IO Error: Could not set lock on file "...": Conflicting lock is held in ...`.
+
+**Cause**: Another process has the file open. Only one process can open a DuckDB file for writing.
+
+**Solution**: Close the other process, such as a dev server or the DuckDB CLI. To share data between processes, send queries through one server or use MotherDuck.
+
+## Grouping
+
+### "column ... must appear in the GROUP BY clause"
+
+**Cause**: A selected column is neither grouped nor aggregated. It also happens when the selected and the grouped expression both contain a parameter, because DuckDB treats the two parameters as different.
+
+**Solution**: Add the column to `groupBy()`, or wrap it in `anyValue()`. For an expression with parameters, alias it once and group by the alias:
+
+```typescript
+const month = sql<Date>`date_trunc(${'month'}, ${orders.createdAt})`.as(
+  'month'
+);
+await db.select({ month, orders: countN() }).from(orders).groupBy(month);
+```
+
+## Loading Rows
+
+### "appendRows(): column "..." was left out"
+
+**Cause**: The column has a default that DuckDB's appender cannot evaluate, such as `nextval()` or a random value.
+
+**Solution**: Set the column in every row, use `$defaultFn()` in the table definition, or use `db.insert()`.
 
 ## JSON Column Errors
 
@@ -115,7 +175,7 @@ try {
 
 **Cause**: A statement inside the transaction failed and the callback caught the error. DuckDB aborts the whole transaction on a failed statement, so nothing can be committed. The original statement error is on `error.cause`.
 
-**Solution**: Rethrow the statement error, or catch it outside `db.transaction()`. Validate data before writing, or move the risky write into its own `db.transaction()`. Parser and catalog errors, such as a SQL typo or a missing table, do not abort the transaction.
+**Solution**: Rethrow the statement error, or catch it outside `db.transaction()`. Validate data before writing, or move the risky write into its own `db.transaction()`. DuckDB 2.0 aborts on every failed statement. DuckDB 1.x keeps the transaction open after parser, binder and catalog errors, such as a SQL typo or a missing table.
 
 ### "Transaction config is not supported by DuckDB, which has no SET TRANSACTION statement"
 
@@ -139,9 +199,9 @@ try {
 
 **Symptom**: Large `DECIMAL` values come back rounded.
 
-**Cause**: `numeric()` columns selected with `db.select()` return exact strings. Raw `db.execute()` results, SQL expressions, relational queries, `executeBatches()` and `executeArrow()` read `DECIMAL` as JavaScript numbers, which keep about 15 significant digits.
+**Cause**: `numeric()` columns selected with `db.select()` or relational queries return exact strings. Raw `db.execute()` results, SQL expressions, raw SQL in `executeBatches()` and `executeArrow()` read `DECIMAL` as JavaScript numbers by default, which keep about 15 significant digits.
 
-**Solution**: Select the column through a `numeric()` column, or cast to `VARCHAR` in SQL, for example ``sql`CAST(${orders.total} AS VARCHAR)` ``, and parse it with a decimal library. See [DECIMAL Precision]({{ '/reference/limitations' | relative_url }}#decimal-precision).
+**Solution**: Select the column through a `numeric()` column, set `decimalMode: 'string'` in `drizzle()` to preserve exact DECIMAL strings across raw, streaming, columnar and nested reads, or cast to `VARCHAR` in SQL, for example ``sql`CAST(${orders.total} AS VARCHAR)` ``, and parse it with a decimal library. See [DECIMAL Precision]({{ '/reference/limitations' | relative_url }}#decimal-precision).
 
 ### COUNT or SUM returns a bigint
 
@@ -344,6 +404,14 @@ await db.execute(sql`
 await db.execute(sql`CREATE SCHEMA IF NOT EXISTS drizzle`);
 await migrate(db, './drizzle');
 ```
+
+### "Migration ... failed at statement ..."
+
+**Symptom**: `migrate()` throws `Migration "20240101000000_init" failed at statement 2 of 3: ...`.
+
+**Cause**: DuckDB rejected that statement of the migration file. Statements are separated by `--> statement-breakpoint`. The whole run is rolled back, so no migration from it is applied. The DuckDB error is also in `error.cause`.
+
+**Solution**: Fix the statement and run `migrate()` again. Files that drizzle-kit wrote for Postgres can use features DuckDB lacks, such as `serial`, `jsonb` and `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`.
 
 ### "Catalog write-write conflict" During Migrations
 

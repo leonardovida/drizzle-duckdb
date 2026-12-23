@@ -26,21 +26,22 @@ Settings and query patterns that affect DuckDB throughput and latency.
 const count = await db.appendRows(events, rows); // number of rows appended
 ```
 
-Measured on one machine with `@duckdb/node-api` 1.5.6, 10,000 rows of 3 columns:
+For batches of at least 512 rows, the driver can group compatible values into DuckDB data chunks. This cuts the number of calls into the native client. Use the JavaScript types below to keep the whole batch on this path.
 
-```
-db.insert().values(rows):  275 ms
-db.appendRows(table, rows): 13 ms
-```
+| DuckDB column                                                | JavaScript value                                |
+| ------------------------------------------------------------ | ----------------------------------------------- |
+| `TINYINT`, `SMALLINT`, `INTEGER` and their unsigned variants | An integer `number` in the column's range       |
+| `BIGINT`, `UBIGINT`                                          | A `bigint` in the column's range                |
+| `DOUBLE`, `BOOLEAN`, `VARCHAR`                               | A `number`, `boolean` or `string`, respectively |
 
-Rules:
+Nulls work on this path. If a value needs a cast or a database default, DuckDB handles the current chunk and the rest of the batch through row appends. Out-of-range integers still raise conversion errors. To compare numeric and mixed-width integer loads, run `bun run perf:run -- test/perf/append.bench.ts`.
 
-- Row objects use the same keys as `db.insert()`. Missing keys take the column default, including `$defaultFn()` values.
+- Row objects use the same keys as `db.insert()`. Missing keys take the column default, including `$defaultFn()` values. A database default must be constant. For `nextval()` or random defaults, set the value in every row or use `insert()`.
 - There is no `RETURNING` and no `ON CONFLICT`. Use `db.insert()` for those.
-- Values a column sends as SQL cannot be appended: `duckDbStruct` and `duckDbUnion` values, empty lists, and lists or maps that hold objects or Buffers. `appendRows()` throws and names the column.
+- Use `insert()` for `duckDbStruct`, `duckDbVariant`, `duckDbUnion` and lists or maps that hold objects or Buffers. The appender cannot evaluate their SQL expressions.
 - Tables with generated columns are not supported.
 - It needs an `@duckdb/node-api` connection or pool. pg_duckdb clients throw.
-- Outside a transaction, a failure can leave earlier rows of the batch in the table. For all or nothing, use `db.transaction((tx) => tx.appendRows(table, rows))`.
+- Either every row is appended or none is. DuckDB's appender writes its buffer every 204,800 rows, so the driver opens a transaction for larger batches unless one is already open. Split a load that is too large for one transaction into several calls.
 
 ## Prepared Statements Are Not Cached
 
@@ -93,41 +94,47 @@ const pool = createDuckDBConnectionPool(instance, {
 });
 ```
 
-### Benchmark: Pool vs Single Connection
+### Measure concurrent queries
 
-```
-10 concurrent queries:
-  Single connection: 2,120ms (serialized)
-  Pool (size 4):       657ms (3.2x faster)
-
-Heavy workload (8 concurrent):
-  Single: 953ms
-  Pool:   244ms (3.9x faster)
-```
+Run `bun run perf:run -- test/perf/paired.bench.ts -t concurrency` to compare eight simultaneous count queries on one connection and a pool of four. Also test representative queries against your own database. Large scans may already use every available DuckDB thread.
 
 ## Streaming Large Results
 
-For queries returning many rows, use streaming to avoid memory pressure.
+For queries returning many rows, process each batch before asking for the next one. Saving all the batches in an array keeps the entire result in memory. A smaller `rowsPerChunk` limits the size of each batch your code receives. DuckDB may still fetch a larger native chunk. On pg_duckdb, the client materializes the query before the driver splits the result.
 
 ### Batch Streaming
+
+Stream a query builder to get typed, decoded rows:
+
+```typescript
+const query = db.select().from(invoices).orderBy(invoices.id);
+for await (const rows of db.executeBatches(query, { rowsPerChunk: 10_000 })) {
+  for (const row of rows) {
+    processInvoice(row.id, row.amount);
+  }
+}
+```
+
+With raw SQL, pass the row type:
 
 ```typescript
 import { sql } from 'drizzle-orm';
 
-// Stream 100,000 rows per batch
-for await (const rows of db.executeBatches(sql`SELECT * FROM large_table`, {
-  rowsPerChunk: 100000,
-})) {
-  // Process each chunk of mapped rows
+// Keep exact amounts as text without casting every column to VARCHAR.
+const query = sql`select id, amount from invoices`;
+for await (const rows of db.executeBatches<{ id: bigint; amount: string }>(
+  query,
+  { rowsPerChunk: 10_000, decimalMode: 'string' }
+)) {
   for (const row of rows) {
-    processRow(row);
+    processInvoice(row.id, row.amount);
   }
 }
 ```
 
 ### Raw Array Streaming
 
-For maximum performance with large datasets:
+Choose positional rows if the next step already accepts arrays. Both native streaming APIs convert directly to their requested row shape.
 
 ```typescript
 // Stream raw arrays (no object mapping overhead)
@@ -158,9 +165,9 @@ It returns an Arrow table only when the client result exposes an Arrow API. `@du
 
 Run `bun run perf:run` to compare native rows, raw objects, builders, columnar output, streaming, concurrency and exact decimal conversion. Benchmarks validate row counts or checksums. The output includes throughput and relative margin of error, with runtime, CPU, dependency and dataset metadata in `action-bench.json.meta.json`. Raw Vitest measurements are saved under `perf-results/`.
 
-Use `bun run perf:compare -- --fail-on-regression old.json new.json` to reject missing measurements or a throughput drop beyond the threshold and reported uncertainty. `--allow-new` permits added benchmarks, while removed benchmarks still fail. Pull requests measure their base revision on the same runner before applying this gate. Historical action reports use a `105.2631579%` worsening ratio for a 5% throughput drop and report alerts without independently failing the job.
+Use `bun run perf:compare -- --fail-on-regression old.json new.json` to reject missing measurements or a throughput drop beyond the threshold and reported uncertainty. Both inputs accept `action-bench.json` or raw Vitest reports under `perf-results/`. For repeated runs, pass comma-separated paths on each side, such as `old1.json,old2.json new1.json,new2.json`. `--allow-new` permits added benchmarks, while removed benchmarks still fail. Pull requests measure their base revision on the same runner before applying this gate. Historical action reports use a `105.2631579%` worsening ratio for a 5% throughput drop and report alerts without independently failing the job.
 
-After building, run `node --expose-gc scripts/measure-memory.ts` with Node 24 or newer for separate-process memory comparisons. It saves RSS observations and checksums in `perf-results/memory.json`. RSS is sampled, so observed peaks are lower bounds. Latency alone does not establish memory efficiency.
+After building, run `node --expose-gc scripts/measure-memory.ts` with Node 24 or newer for separate-process memory comparisons. It saves RSS observations and checksums in `perf-results/memory.json`. The `stream` and `objects` cases read the same rows in positional and object batches. RSS is sampled, so observed peaks are lower bounds.
 
 Pools expose `pool.stats()` for current leases, idle connections, pending creation, queue depth, queue wait time, timeouts and recycling. Measure these counters before changing the pool size.
 
@@ -178,12 +185,7 @@ const users = await db
   .from(usersTable);
 ```
 
-### Benchmark: Wide vs Narrow Selection
-
-```
-Wide row (8 columns):   39 ops/sec
-Narrow (2 columns):  4,707 ops/sec
-```
+Compare projections on the same table with the same filters and row count. The time saved depends on the selected types and the volume of data that crosses into JavaScript.
 
 ### Prefer Native DuckDB Types
 
@@ -317,16 +319,15 @@ const elapsedMs = Date.now() - startedAt;
 console.log(`Query took ${elapsedMs}ms`);
 ```
 
-### Warm-Up Critical Queries
+### Warm Up the Pool at Startup
 
-For latency-sensitive applications, warm up caches at startup:
+For latency-sensitive applications, warm up the connection pool and DuckDB extensions at startup so the first user request does not wait for connection setup or SQL AST cache population:
 
 ```typescript
 async function warmUp(db) {
-  // Execute critical queries once to populate caches
+  // Run lightweight queries to initialize pooled connections
   await db.select().from(users).limit(1);
   await db.select().from(orders).limit(1);
-  // ... other frequently-used queries
 }
 
 // Call during application startup
@@ -342,20 +343,20 @@ await warmUp(db);
 - [ ] Use native DuckDB type helpers (`duckDbList`, `duckDbJson`, etc.)
 - [ ] Create indexes for frequently-queried columns
 - [ ] Use `duckDbJson()` instead of Postgres `json`/`jsonb`
-- [ ] Warm up caches at application startup
+- [ ] Warm up pooled connections at application startup
 - [ ] Track query latency and pool queue behavior in production
 
 ## Troubleshooting Slow Queries
 
 ### Symptoms and Solutions
 
-| Symptom                                | Likely Cause                | Solution              |
-| -------------------------------------- | --------------------------- | --------------------- |
-| First query is slow, repeats are fast  | Cache population            | Warm up at startup    |
-| Large inserts are slow                 | One parameter per value     | Use `db.appendRows()` |
-| Concurrent requests queue up           | Single connection           | Use connection pool   |
-| Memory spikes on large results         | Full materialization        | Use streaming         |
-| JOIN queries fail with ambiguous error | Unqualified raw SQL columns | Qualify the columns   |
+| Symptom                                | Likely Cause                | Solution                       |
+| -------------------------------------- | --------------------------- | ------------------------------ |
+| First query is slow, repeats are fast  | Cold pool or extension init | Warm up connections at startup |
+| Large inserts are slow                 | One parameter per value     | Use `db.appendRows()`          |
+| Concurrent requests queue up           | Single connection           | Use connection pool            |
+| Memory spikes on large results         | Full materialization        | Use streaming                  |
+| JOIN queries fail with ambiguous error | Unqualified raw SQL columns | Qualify the columns            |
 
 ### Enable Query Logging
 

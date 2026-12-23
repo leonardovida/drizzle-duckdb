@@ -49,38 +49,6 @@ export function parseArgs(argv: string[]): CliArgs {
   return { ghaOutput, runFilters };
 }
 
-/**
- * Reads benchmark tasks from the Vitest JSON reporter. The value is 1000 over
- * the mean latency in milliseconds, which is the `hz` that Vitest 4 reported.
- * tinybench's `throughput.mean` averages per-sample rates instead and runs
- * higher, so it would not compare with the recorded history.
- */
-export function toActionRows(data: any): ActionBenchRow[] {
-  const rows: ActionBenchRow[] = [];
-
-  for (const file of data?.testResults ?? []) {
-    for (const test of file.assertionResults ?? []) {
-      for (const benchmark of test.benchmarks ?? []) {
-        for (const task of benchmark.tasks ?? []) {
-          const mean = task?.latency?.mean;
-          if (task?.fromStore || typeof mean !== 'number' || !(mean > 0)) {
-            continue;
-          }
-
-          rows.push({
-            name: task.name,
-            unit: 'ops/s',
-            value: 1000 / mean,
-            range: task.latency.rme ?? 0,
-          });
-        }
-      }
-    }
-  }
-
-  return rows.sort((a, b) => a.name.localeCompare(b.name));
-}
-
 async function writeJson(
   outPath: string,
   rows: ActionBenchRow[]
@@ -144,8 +112,14 @@ async function main(): Promise<void> {
   await runVitest(tempJson, runFilters);
 
   const raw = await fs.readFile(tempJson, 'utf8');
-  const rows = toActionRows(JSON.parse(raw));
-  normalizePerfFile(rows);
+  const rows = normalizePerfFile(JSON.parse(raw))
+    .map<ActionBenchRow>(({ name, opsPerSecond, relativeMargin }) => ({
+      name,
+      unit: 'ops/s',
+      value: opsPerSecond,
+      range: relativeMargin,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
   await fs.unlink(tempJson).catch(() => {});
 
   const outPath = ghaOutput ?? 'action-bench.json';

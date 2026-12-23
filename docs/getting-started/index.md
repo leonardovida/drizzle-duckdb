@@ -12,7 +12,7 @@ Drizzle DuckDB brings [Drizzle ORM](https://orm.drizzle.team/) to [DuckDB](https
 
 {: .warning }
 
-> Install `@duckdbfan/drizzle-duckdb`.
+> For the v3 examples below, install `@duckdbfan/drizzle-duckdb@next`, `drizzle-orm@rc` and `@duckdb/node-api`. [The agent guide]({{ '/llms.txt' | relative_url }}) also ships with the package.
 
 ## What is Drizzle DuckDB?
 
@@ -40,8 +40,8 @@ DuckDB is less suited for:
 ## Quick Example
 
 ```typescript
-import { DuckDBInstance } from '@duckdb/node-api';
 import { drizzle } from '@duckdbfan/drizzle-duckdb';
+import { sql } from 'drizzle-orm';
 import { pgTable, integer, text } from 'drizzle-orm/pg-core';
 
 // Define your schema
@@ -51,14 +51,18 @@ const users = pgTable('users', {
   email: text('email').notNull(),
 });
 
-// Connect to DuckDB
-const instance = await DuckDBInstance.create(':memory:');
-const connection = await instance.connect();
-const db = drizzle(connection);
-
-// Query with full type safety
-const allUsers = await db.select().from(users);
-//    ^? { id: number; name: string; email: string }[]
+const db = await drizzle(':memory:');
+try {
+  await db.execute(sql`create table users (
+    id integer primary key, name text not null, email text not null
+  )`);
+  await db
+    .insert(users)
+    .values({ id: 1, name: 'Ada', email: 'ada@example.com' });
+  console.log(await db.select().from(users));
+} finally {
+  await db.close();
+}
 ```
 
 ## Status

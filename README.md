@@ -4,95 +4,281 @@
 
 ### DuckDB dialect for [Drizzle ORM](https://orm.drizzle.team/)
 
-[![npm version](https://img.shields.io/npm/v/@duckdbfan/drizzle-duckdb)](https://www.npmjs.com/package/@duckdbfan/drizzle-duckdb)
+[![npm latest](https://img.shields.io/npm/v/@duckdbfan/drizzle-duckdb/latest?label=latest)](https://www.npmjs.com/package/@duckdbfan/drizzle-duckdb)
+[![npm next](https://img.shields.io/npm/v/@duckdbfan/drizzle-duckdb/next?label=next)](https://www.npmjs.com/package/@duckdbfan/drizzle-duckdb?activeTab=versions)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
-[Documentation](https://leonardovida.github.io/drizzle-duckdb/) • [LLM Context](https://leonardovida.github.io/drizzle-duckdb/llms.txt) • [Examples](./example) • [Contributing](#contributing)
+[Documentation](https://leonardovida.github.io/drizzle-duckdb/) • [Agent guide](https://leonardovida.github.io/drizzle-duckdb/llms.txt) • [Examples](./example) • [Troubleshooting](https://leonardovida.github.io/drizzle-duckdb/reference/troubleshooting)
 
 </div>
 
 <br>
 
-**Drizzle DuckDB** brings [Drizzle ORM](https://orm.drizzle.team/) to [DuckDB](https://duckdb.org/), the in-process analytical database. You get Drizzle's type-safe query builder, migrations and TypeScript inference on top of DuckDB. It works with in-memory databases, local files, [MotherDuck](https://motherduck.com/) and Postgres servers running [`pg_duckdb`](https://github.com/duckdb/pg_duckdb).
+Query [DuckDB](https://duckdb.org/) from TypeScript with [Drizzle ORM](https://orm.drizzle.team/). Tables, filters, joins and results are typed. The same code runs on an in-memory database, a local file, [MotherDuck](https://motherduck.com/), DuckLake, or a Postgres server with [`pg_duckdb`](https://github.com/duckdb/pg_duckdb).
 
-> **Status:** Experimental. Query building, migrations and type inference are stable. Some DuckDB-specific types and edge cases are still being refined.
+DuckDB is an analytical database that runs inside your process, so there is no server to start.
 
-> **Version 3 is a release candidate.** It requires drizzle-orm 1.0, which is itself a release candidate, and is published under the `next` tag. Version 2.6 remains the `latest` release and works with drizzle-orm 0.40.1 to 0.45. Its source and documentation are on the [`2.x` branch](https://github.com/leonardovida/drizzle-duckdb/tree/2.x). See [Upgrading to v3](https://leonardovida.github.io/drizzle-duckdb/reference/upgrading-to-v3).
-
-Every docs page has a **Markdown (raw)** button with LLM-friendly source.
+- **New to DuckDB or Drizzle?** Run the [Quick Start](#quick-start), then pick a [common task](#common-tasks).
+- **Coming from Postgres?** Read [what differs](#what-differs-from-postgres) first.
+- **Working with a coding agent?** See [For coding agents](#for-coding-agents).
 
 ## Installation
 
+This README covers version 3, a release candidate for Drizzle ORM 1.0. Install it with the `next` and `rc` tags:
+
 ```bash
-bun add @duckdbfan/drizzle-duckdb@next drizzle-orm@rc @duckdb/node-api
-# or: npm install / pnpm add with the same packages
+npm install @duckdbfan/drizzle-duckdb@next drizzle-orm@rc @duckdb/node-api
+# bun add @duckdbfan/drizzle-duckdb@next drizzle-orm@rc @duckdb/node-api
 ```
 
-| Requirement        | Supported versions                                                                  |
-| ------------------ | ----------------------------------------------------------------------------------- |
-| `drizzle-orm`      | 1.0.0-rc.5 to 1.0.0-rc.99, or 1.x from 1.0.0. npm snapshot builds do not match      |
-| `@duckdb/node-api` | 1.4.4 or newer, below 1.6.0, including `-r.N` builds such as `1.5.6-r.2`            |
-| Runtime            | Node.js 22 or newer, or Bun                                                         |
+| Your Drizzle ORM | Use | Install tag |
+| --- | --- | --- |
+| 1.0 release candidate | Version 3, this README | `@next` |
+| 0.40.1 through 0.45 | [Version 2](https://github.com/leonardovida/drizzle-duckdb/tree/2.x) | `@latest`, the default |
+
+You need Node.js 22 or newer, or Bun, and an ESM project (`"type": "module"`). [Installation](https://leonardovida.github.io/drizzle-duckdb/getting-started/installation) lists the exact peer ranges. [Upgrading to v3](https://leonardovida.github.io/drizzle-duckdb/reference/upgrading-to-v3) covers the move from version 2.
 
 ## Quick Start
 
 ```typescript
 import { drizzle } from '@duckdbfan/drizzle-duckdb';
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { integer, pgTable, text } from 'drizzle-orm/pg-core';
 
 const users = pgTable('users', {
   id: integer('id').primaryKey(),
   name: text('name').notNull(),
-  email: text('email').notNull(),
 });
 
-const db = await drizzle(':memory:');
+const db = await drizzle(':memory:'); // or './app.duckdb'
 
-await db.execute(sql`
-  CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL
-  )
-`);
+try {
+  // pgTable() only describes the table. This creates it.
+  await db.execute(sql`create table users (id integer primary key, name text not null)`);
 
-await db.insert(users).values([
-  { id: 1, name: 'Alice', email: 'alice@example.com' },
-  { id: 2, name: 'Bob', email: 'bob@example.com' },
-]);
+  await db.insert(users).values([
+    { id: 1, name: 'Ada' },
+    { id: 2, name: 'Grace' },
+  ]);
 
-const allUsers = await db.select().from(users);
-//    ^? { id: number; name: string; email: string }[]
-
-await db.close();
+  const [user] = await db.select().from(users).where(eq(users.id, 1));
+  console.log(user); // { id: 1, name: 'Ada' }
+} finally {
+  await db.close();
+}
 ```
 
-Schemas use the regular `drizzle-orm/pg-core` builders (`pgTable`, `pgSchema` and so on), and all standard Drizzle query methods work. DuckDB SQL is largely Postgres-compatible, and the dialect adapts queries where it is not.
+Save it as `example.ts` and run `npx tsx example.ts` or `bun example.ts`.
 
-## Connecting
+Define tables with `drizzle-orm/pg-core` and open the database with this package. Drizzle's own [query documentation](https://orm.drizzle.team/docs/select) applies to the rest.
 
-Pass a path and the driver creates a connection pool for you. `await db.close()` closes it.
+## Common tasks
+
+| Task | Use |
+| --- | --- |
+| [Connect](#connect) to a file, MotherDuck or an existing client | `drizzle()` |
+| [Create tables](#create-tables) | `migrate()` or raw SQL |
+| [Use tables that already exist](#use-an-existing-database) | `duckdb-introspect` |
+| [Query Parquet, CSV or JSON files](#query-files) | `readParquet()`, `readCsv()`, `readJson()` |
+| [Aggregate](#aggregate) | `olap()`, `sumN()`, `countN()` |
+| [Load many rows](#load-many-rows) | `db.appendRows()` |
+| [Read a large result](#read-a-large-result) | `db.executeBatches()` |
+| [Store lists, structs, maps and JSON](#duckdb-types) | `duckDbList()`, `duckDbStruct()`, `duckDbJson()` |
+| [Write atomically](#transactions) | `db.transaction()` |
+
+### Connect
 
 ```typescript
-import { drizzle } from '@duckdbfan/drizzle-duckdb';
-
-// In-memory
-const db = await drizzle(':memory:');
-
-// Local file (created if missing)
-const db = await drizzle('./my-database.duckdb');
-
-// MotherDuck
-const db = await drizzle({
+const memory = await drizzle(':memory:');
+const file = await drizzle('./app.duckdb'); // created if missing
+const cloud = await drizzle({
   connection: {
     path: 'md:my_database',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
 });
+```
 
-// DuckLake catalog
-const db = await drizzle(':memory:', {
+These forms return a promise and open a pool of 4 connections, because DuckDB runs one query at a time on each. Change it with `pool: { size: 8 }`, or use `pool: false` for one connection. Call `await db.close()` when you are done.
+
+If you already have a client, pass it in. This form is synchronous:
+
+```typescript
+import { DuckDBInstance } from '@duckdb/node-api';
+
+const instance = await DuckDBInstance.create('./app.duckdb');
+const db = drizzle(await instance.connect());
+```
+
+It also takes a pool from `createDuckDBConnectionPool()` or a `pg.Pool` connected to a `pg_duckdb` server. See [Database Connection](https://leonardovida.github.io/drizzle-duckdb/core/connection) for server, serverless and singleton patterns.
+
+### Create tables
+
+Generate SQL with Drizzle Kit 1.0 (`dialect: 'postgresql'`), then apply it:
+
+```typescript
+import { migrate } from '@duckdbfan/drizzle-duckdb';
+
+await migrate(db, './drizzle');
+```
+
+Concurrent `migrate()` calls apply each migration once. Drizzle Kit writes Postgres SQL, so replace `serial` columns with a sequence. See [Migrations](https://leonardovida.github.io/drizzle-duckdb/features/migrations).
+
+### Use an existing database
+
+Generate the Drizzle schema from the tables you have:
+
+```bash
+npx duckdb-introspect --url ./app.duckdb --out ./src/schema.ts
+```
+
+See [Introspection](https://leonardovida.github.io/drizzle-duckdb/features/introspection) for MotherDuck, views and the `introspect()` function.
+
+### Query files
+
+DuckDB reads files directly, without an import step:
+
+```typescript
+import { readParquet } from '@duckdbfan/drizzle-duckdb';
+import { sql } from 'drizzle-orm';
+
+const rows = await db.execute<{ region: string; orders: number }>(sql`
+  select region, count(*)::int as orders
+  from ${readParquet('./sales/*.parquet')}
+  group by region
+`);
+```
+
+The path is sent as a parameter, so it can come from a variable. Pass DuckDB's reader options as `readCsv('./sales.csv', { named: { delim: ';' } })`. The [Parquet example](./example/parquet-analytics.ts) shows typed selections and joins over files.
+
+### Aggregate
+
+`sumN`, `avgN` and `countN` return numbers. Name the group keys to get typed rows:
+
+```typescript
+import { countN, olap, sumN } from '@duckdbfan/drizzle-duckdb';
+
+const rows = await olap(db)
+  .from(sales)
+  .groupBy({ region: sales.region })
+  .measures({ revenue: sumN(sales.amount), orders: countN() })
+  .orderBy(sales.region)
+  .run();
+// { region: string; revenue: number; orders: number }[]
+```
+
+Percentiles, window functions and `anyValue` are in [OLAP Helpers](https://leonardovida.github.io/drizzle-duckdb/api/olap-helpers).
+
+### Load many rows
+
+```typescript
+await db.appendRows(events, rows); // all rows, or none if one fails
+```
+
+`appendRows()` uses DuckDB's appender and is much faster than `insert()` for large arrays. Use `insert()` when you need `returning()`, `onConflictDoUpdate()` or struct columns. See [Bulk Loading](https://leonardovida.github.io/drizzle-duckdb/reference/performance#bulk-loading).
+
+### Read a large result
+
+A normal query returns every row in one array. `executeBatches()` returns the same typed rows in batches:
+
+```typescript
+const query = db.select().from(events).orderBy(events.id);
+
+for await (const rows of db.executeBatches(query, { rowsPerChunk: 10_000 })) {
+  await handle(rows);
+}
+```
+
+`executeBatchesRaw()` yields positional rows for exports, and `executeArrow()` returns columns. See [Performance Tuning](https://leonardovida.github.io/drizzle-duckdb/reference/performance).
+
+### DuckDB types
+
+```typescript
+import { duckDbJson, duckDbList, duckDbStruct } from '@duckdbfan/drizzle-duckdb';
+
+const products = pgTable('products', {
+  id: integer('id').primaryKey(),
+  tags: duckDbList<string>('tags', 'VARCHAR'),
+  size: duckDbStruct<{ width: number; height: number }>('size', {
+    width: 'INTEGER',
+    height: 'INTEGER',
+  }),
+  details: duckDbJson<{ color: string }>('details'),
+});
+
+await db.insert(products).values({
+  id: 1,
+  tags: ['new', 'sale'],
+  size: { width: 10, height: 20 },
+  details: { color: 'red' },
+});
+```
+
+Filter lists with Drizzle's `arrayContains()`, `arrayContained()` and `arrayOverlaps()`. There are also helpers for maps, unions, variants, blobs, intervals and timestamps. See [Column Types](https://leonardovida.github.io/drizzle-duckdb/api/columns).
+
+### Transactions
+
+```typescript
+await db.transaction(async (tx) => {
+  await tx.insert(orders).values({ id: 1, total: '19.90' });
+  await tx.update(stock).set({ left: 4 }).where(eq(stock.productId, 7));
+});
+```
+
+Use `tx` for every query inside the callback. If a statement fails, let the error leave the callback. See [Transactions](https://leonardovida.github.io/drizzle-duckdb/core/transactions).
+
+## What differs from Postgres
+
+| Postgres habit | With DuckDB |
+| --- | --- |
+| `json()` and `jsonb()` columns | They throw. Use `duckDbJson()` |
+| `serial` columns | Use a sequence with `default nextval('...')`, or set ids yourself |
+| Savepoints | There are none. An inner rollback cancels the outer transaction too |
+| Catching a failed statement and continuing | DuckDB rolls the whole transaction back |
+| `isolationLevel` and other transaction options | They reject. DuckDB has no `SET TRANSACTION` |
+| ``sql`count(*)` `` | It returns a `bigint`. Use `countN()` or Drizzle's `count()` |
+| Many clients writing one file | One process can write a DuckDB file at a time |
+
+[Limitations](https://leonardovida.github.io/drizzle-duckdb/reference/limitations) has the full list, and [Coming from Postgres](https://leonardovida.github.io/drizzle-duckdb/getting-started/coming-from-postgres) is a porting checklist.
+
+## For coding agents
+
+The package ships a compact guide with rules, API and error fixes. It always matches the installed version:
+
+```
+node_modules/@duckdbfan/drizzle-duckdb/docs/llms.txt
+```
+
+Add this to your project's `AGENTS.md` or `CLAUDE.md`:
+
+```md
+This project uses @duckdbfan/drizzle-duckdb. Before writing database code, read
+node_modules/@duckdbfan/drizzle-duckdb/docs/llms.txt.
+```
+
+The same guide is [online](https://leonardovida.github.io/drizzle-duckdb/llms.txt). Every documentation page has a **Copy page** button that copies its Markdown. The main functions carry TSDoc with examples, so editors and agents can read them from the type declarations.
+
+## MotherDuck and DuckLake
+
+Everything above works on MotherDuck. The package also has typed helpers for its table functions, such as Dives, Flights, Guides and roles, and for its AI functions:
+
+```typescript
+import { mdListDives, mdPromptJev } from '@duckdbfan/drizzle-duckdb';
+
+const dives = await db.execute(sql`select id, title from ${mdListDives({ limit: 10 })}`);
+
+const labels = await db
+  .select({ id: reviews.id, topic: mdPromptJev(reviews.body, {
+    instructions: 'What is this review about?',
+    choice: ['price', 'quality', 'delivery'],
+  }) })
+  .from(reviews);
+```
+
+Attach a DuckLake catalog with the `ducklake` option:
+
+```typescript
+const lake = await drizzle(':memory:', {
   ducklake: {
     catalog: './ducklake.duckdb',
     attachOptions: { dataPath: './ducklake-data' },
@@ -100,254 +286,41 @@ const db = await drizzle(':memory:', {
 });
 ```
 
-Calls with the same file path share one DuckDB instance in a process, so they see each other's writes. `:memory:` is never shared.
-
-You can also pass your own connection, pool or `pg_duckdb` client. These calls are synchronous:
-
-```typescript
-import { DuckDBInstance } from '@duckdb/node-api';
-import pg from 'pg';
-
-// Existing DuckDB connection
-const instance = await DuckDBInstance.create(':memory:');
-const db = drizzle(await instance.connect());
-
-// Postgres server with pg_duckdb. A pg.Client works too.
-const db = drizzle(new pg.Pool({ connectionString: process.env.DATABASE_URL }));
-```
-
-A `pg.Pool` is wrapped with `createPgDuckConnectionPool()`, so each transaction runs on one pooled client and `await db.close()` ends the pool.
-
-See [Database Connection](https://leonardovida.github.io/drizzle-duckdb/core/connection) for singleton and serverless patterns.
-
-## Connection Pooling
-
-DuckDB runs one query per connection, so the path forms above create a pool (default size 4).
-
-- Set the size or a MotherDuck preset: `pool: { size: 8 }`, `pool: 'jumbo'` or `pool: 'giga'`.
-- Tune recycling: `pool: { size: 8, idleTimeoutMs: 60_000, maxLifetimeMs: 10 * 60_000 }`.
-- Disable pooling: `pool: false`.
-- Transactions pin one pooled connection for their whole lifetime.
-- `pool` is ignored when you pass a connection or pool instance.
-
-Create the pool yourself when you need the `setup` hook or want to share it between `drizzle()` instances:
-
-```typescript
-import { DuckDBInstance } from '@duckdb/node-api';
-import { createDuckDBConnectionPool, drizzle } from '@duckdbfan/drizzle-duckdb';
-
-const instance = await DuckDBInstance.create('md:', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
-});
-const pool = createDuckDBConnectionPool(instance, {
-  size: 8,
-  acquireTimeout: 20_000,
-  maxWaitingRequests: 200,
-  maxLifetimeMs: 10 * 60_000,
-  idleTimeoutMs: 60_000,
-});
-const db = drizzle(pool);
-console.log(pool.stats()); // Leases, queue depth, waits, recycling and timeouts
-```
-
-`acquireTimeout` limits time in the pool queue. Connection creation and setup run after that wait and have no deadline from this option. Check `pool.stats()` before increasing pool size, since more connections can compete with DuckDB's own query threads.
+See the [MotherDuck](https://leonardovida.github.io/drizzle-duckdb/integrations/motherduck), [DuckLake](https://leonardovida.github.io/drizzle-duckdb/integrations/ducklake), [Next.js](https://leonardovida.github.io/drizzle-duckdb/integrations/nextjs) and [Bun](https://leonardovida.github.io/drizzle-duckdb/integrations/bun) guides.
 
 ## Configuration
 
-```typescript
-import { DefaultLogger } from 'drizzle-orm';
+Pass options as the second argument of `drizzle()`, or next to `connection`.
 
-const db = await drizzle(':memory:', {
-  // Log every query
-  logger: new DefaultLogger(),
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `logger` | none | `true` or a Drizzle logger, to print each query |
+| `relations` | none | Result of `defineRelations()`, for `db.query` |
+| `pool` | 4 connections | `{ size, ... }`, a preset such as `'standard'`, or `false` |
+| `decimalMode` | `'number'` | `'string'` keeps every DECIMAL digit in raw and streamed reads |
+| `dateParams` | `'timestamp'` | `'timestamptz'` binds a bare `Date` in `` sql`...` `` as an instant |
+| `ducklake` | none | Attach a DuckLake catalog on every connection |
 
-  // Pool size, preset, or timeout and recycling options
-  pool: { size: 8, idleTimeoutMs: 60_000 },
-
-  // Bind a bare Date in sql`...` as TIMESTAMPTZ instead of a naive TIMESTAMP
-  dateParams: 'timestamptz', // Default: 'timestamp'
-
-  // Preserve DECIMAL values as strings in raw, streaming and nested reads
-  decimalMode: 'string', // Default: 'number'
-
-  // Legacy raw SQL join qualification heuristic, opt in only if needed
-  qualifyRawJoinColumns: false,
-
-  // Throw on Postgres-style array literals like '{1,2,3}' (default: false)
-  rejectStringArrayLiterals: false,
-
-  // Relations from defineRelations() for relational queries
-  relations,
-});
-```
-
-`pool` and `ducklake` apply only to the path and `{ connection }` forms. The other options also work with `drizzle(connection, { ... })`. See [Configuration](https://leonardovida.github.io/drizzle-duckdb/reference/configuration) for the full list.
-
-## DuckDB Types
-
-DuckDB-specific column helpers: `duckDbList`, `duckDbArray`, `duckDbStruct`, `duckDbUnion`, `duckDbMap`, `duckDbJson`, `duckDbBlob`, `duckDbInet`, `duckDbInterval`, `duckDbTimestamp`, `duckDbDate` and `duckDbTime`.
-
-- `duckDbTimestamp` and `duckDbTime` can keep storage variants such as `TIMESTAMP_NS`, `TIMESTAMP_MS`, `TIMESTAMP_S`, `TIME_NS` and `TIME WITH TIME ZONE` through the `duckDbType` and `withTimezone` options.
-- Postgres `json` and `jsonb` columns are rejected. Use `duckDbJson()`.
-- Browser-safe imports live under `@duckdbfan/drizzle-duckdb/helpers`. Introspection emits this path.
-
-See [Column Types](https://leonardovida.github.io/drizzle-duckdb/api/columns) for the full API.
-
-### Arrays
-
-DuckDB supports `@>`, `<@` and `&&` on lists and fixed-size arrays, so Drizzle's `arrayContains`, `arrayContained` and `arrayOverlaps` work unchanged. The DuckDB helpers emit `array_has_all` and `array_has_any`:
-
-```typescript
-import {
-  duckDbArrayContained,
-  duckDbArrayContains,
-  duckDbArrayOverlaps,
-} from '@duckdbfan/drizzle-duckdb';
-
-// Tags include every value
-db.select().from(products).where(duckDbArrayContains(products.tags, ['electronics', 'sale']));
-
-// Tags are a subset of the values
-db.select().from(products).where(duckDbArrayContained(products.tags, ['electronics', 'sale', 'featured']));
-
-// Tags share at least one value
-db.select().from(products).where(duckDbArrayOverlaps(products.tags, ['electronics', 'books']));
-```
-
-First-dimension `array_lower(a, 1)` and `array_upper(a, 1)` calls are rewritten to `array_length` expressions, because DuckDB lacks those functions.
-
-## Transactions
-
-```typescript
-await db.transaction(async (tx) => {
-  await tx.insert(accounts).values({ balance: 100 });
-  await tx.update(accounts).set({ balance: 50 }).where(eq(accounts.id, 1));
-});
-```
-
-DuckDB differs from Postgres here:
-
-- There is no `SAVEPOINT`. Nested transactions reuse the outer one, so an inner rollback aborts everything.
-- Without a pool, other `db` queries wait while a transaction is open on the shared connection, instead of joining it.
-- Any failed statement aborts the whole transaction. Catching the error inside the callback does not keep earlier writes. `db.transaction()` rolls back and rejects.
-- DuckDB has no `SET TRANSACTION`, so `db.transaction()` rejects when it receives a `config` argument (`isolationLevel`, `accessMode`, `deferrable`).
-
-## Migrations
-
-```typescript
-import { migrate } from '@duckdbfan/drizzle-duckdb';
-
-await migrate(db, { migrationsFolder: './drizzle' });
-```
-
-Metadata goes to `drizzle.__drizzle_migrations` by default. Concurrent `migrate()` calls apply each migration once, and DuckLake works as the default catalog. See [Migrations](https://leonardovida.github.io/drizzle-duckdb/features/migrations) for configuration.
-
-## Schema Introspection
-
-Generate a Drizzle schema from an existing database with the CLI:
-
-```bash
-bunx duckdb-introspect --url ./my-database.duckdb --out ./drizzle/schema.ts
-```
-
-Or from code:
-
-```typescript
-import { introspect } from '@duckdbfan/drizzle-duckdb';
-
-const result = await introspect(db, {
-  schemas: ['public', 'analytics'],
-  includeViews: true,
-});
-
-console.log(result.files.schemaTs);
-```
-
-See [Introspection](https://leonardovida.github.io/drizzle-duckdb/features/introspection) for all options.
-
-## Analytics and MotherDuck Helpers
-
-The package ships composable SQL helpers for analytical work:
-
-- OLAP helpers such as `sumN`, `percentileCont`, window helpers and the `olap()` grouped measures builder.
-- Lance vector, full-text and hybrid search.
-- MotherDuck table functions for Dives, Flights, file listings and access tokens, plus session identity scalars such as `mdCurrentEmail()` and `mdIsRoleInSession()`.
-- Typed MotherDuck AI builders: `mdPromptJev()` classifies text or images and `mdPrompt()` generates text or structured output.
-- `duckLakeMergeAdjacentFiles()` for DuckLake compaction.
-- Batch and Arrow reads through `db.executeBatches()`, `db.executeBatchesRaw()` and `db.executeArrow()`.
-- Fast bulk loads through `db.appendRows()`, which uses DuckDB's appender instead of an INSERT statement.
-
-```typescript
-import { sql } from 'drizzle-orm';
-import { mdCreateFlight, mdListDives, mdRunFlight } from '@duckdbfan/drizzle-duckdb';
-
-const dives = await db.execute(sql`
-  select id, title, updated_at
-  from ${mdListDives({ limit: 10, includeOrgShares: true })}
-  order by updated_at desc
-`);
-
-const [flight] = await db.execute(sql`
-  select flight_id, status
-  from ${mdCreateFlight({
-    name: 'daily-refresh',
-    sourceCode: 'print("hello")',
-    scheduleCron: '0 0 * * *',
-    maxRuntimeSec: 1_800,
-    instanceType: 'F16',
-  })}
-`);
-
-await db.execute(sql`
-  select run_number, status
-  from ${mdRunFlight(String(flight.flight_id), { config: { region: 'eu-west-1' } })}
-`);
-```
-
-The Job helpers and older Flight aliases such as `mdJobs()` and `mdFlights()` were removed in 3.0. See [Upgrading to v3](https://leonardovida.github.io/drizzle-duckdb/reference/upgrading-to-v3) for their replacements, [OLAP Helpers](https://leonardovida.github.io/drizzle-duckdb/api/olap-helpers) for the full list, Flight options and log pagination, and [MotherDuck](https://leonardovida.github.io/drizzle-duckdb/integrations/motherduck) for the AI builders.
-
-## Known Limitations
-
-| Feature               | Status                                                                        |
-| --------------------- | ----------------------------------------------------------------------------- |
-| Basic CRUD operations | Full support                                                                  |
-| Joins and subqueries  | Full support                                                                  |
-| Transactions          | No savepoints (nested transactions reuse the outer one). Config rejects    |
-| JSON/JSONB columns    | Use `duckDbJson()` instead                                                    |
-| Prepared statements   | Prepared on every run. No statement cache and no named statements             |
-| Streaming results     | Chunked reads via `executeBatches()`, no cursor streaming                     |
-| Concurrent queries    | One query per connection. Use pooling for parallelism                         |
-
-See [Limitations](https://leonardovida.github.io/drizzle-duckdb/reference/limitations) for details.
+See [Configuration](https://leonardovida.github.io/drizzle-duckdb/reference/configuration) for pool tuning and the remaining options.
 
 ## Examples
 
-- **[Parquet Analytics](./example/parquet-analytics.ts)**: typed selections and grouped measures over Parquet files without importing tables
-- **[MotherDuck NYC Taxi](./example/motherduck-nyc-taxi.ts)**: query the MotherDuck sample NYC taxi dataset with a connection pool
-- **[Analytics Dashboard](./example/analytics-dashboard.ts)**: local in-memory analytics with DuckDB types and Parquet loading
-- **[DuckLake Local](./example/ducklake-local.ts)** and **[DuckLake on MotherDuck](./example/ducklake-motherduck.ts)**: attach a DuckLake catalog
+Run them from a clone of this repository after `bun install`:
 
-Run them from the repository root:
-
-```bash
-bun example/analytics-dashboard.ts
-MOTHERDUCK_TOKEN=your_token bun example/motherduck-nyc-taxi.ts
-```
-
-See [example/README.md](./example/README.md) for the full list.
+- [Analytics dashboard](./example/analytics-dashboard.ts): `bun example/analytics-dashboard.ts`
+- [Parquet analytics](./example/parquet-analytics.ts): `bun example/parquet-analytics.ts`
+- [Local DuckLake](./example/ducklake-local.ts): `bun example/ducklake-local.ts`
+- [MotherDuck examples](./example/README.md): read scaling, concurrent writers and one database per tenant
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](./CONTRIBUTING.md) for the guide and [SECURITY.md](./SECURITY.md) to report a vulnerability.
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for the guide and [SECURITY.md](./SECURITY.md) to report a vulnerability. The [architecture map](https://leonardovida.github.io/drizzle-duckdb/architecture) explains the source tree.
 
 ```bash
-bun install      # install dependencies
-bun run test     # run tests (Vitest, not `bun test`)
-bun run t        # watch mode with the UI
-bun run build    # build dist/
+bun install
+bun run test     # Vitest, not `bun test`
+bun run build
 ```
-
-Include tests for new features in `test/<feature>.test.ts`, note any DuckDB quirks you hit, and use short imperative commit messages.
 
 ## License
 

@@ -1,10 +1,40 @@
 # Drizzle DuckDB
 
-> DuckDB dialect for Drizzle ORM. Type-safe DuckDB for TypeScript.
+> TypeScript driver for Drizzle ORM with DuckDB, MotherDuck and DuckLake. Both lines are public on npm. This guide covers the v3 release candidate (`next`) for Drizzle ORM 1.0 (`rc`). For stable Drizzle ORM 0.x, use version 2 (`latest`) and the [2.x documentation](https://github.com/leonardovida/drizzle-duckdb/tree/2.x).
 
-## Overview
+## Rules
 
-Drizzle DuckDB (`@duckdbfan/drizzle-duckdb`) is a DuckDB dialect adapter for Drizzle ORM. It builds on Drizzle's Postgres driver (`drizzle-orm/pg-core` schemas) and runs queries through `@duckdb/node-api`. It adds DuckDB-native column types (STRUCT, MAP, LIST, ARRAY, JSON), connection pooling, chunked result streaming, migrations, schema introspection, OLAP helpers, and MotherDuck and DuckLake support.
+Follow these to avoid the common errors:
+
+1. Import tables, columns and types from `drizzle-orm/pg-core`, operators and `sql` from `drizzle-orm`, and `drizzle` and every `duckDb*` helper from `@duckdbfan/drizzle-duckdb`.
+2. `await drizzle(path)` and `await drizzle({ connection })` return promises. `drizzle(client)` returns the database directly.
+3. `pgTable()` does not create a table. Run DDL or `migrate()` first.
+4. DuckDB has no `serial`. Use `integer('id').primaryKey()` with explicit ids, or a sequence with `default nextval('...')`.
+5. Use `duckDbJson()`. Queries with pg `json()` or `jsonb()` columns throw.
+6. Inside `db.transaction(async (tx) => ...)` run every query on `tx`, pass no second argument, avoid nested transactions and do not catch a failed statement to continue.
+7. A raw ``sql`count(*)` `` or integer `sum` returns a `bigint`, which `JSON.stringify` rejects. Use `countN()` and `sumN()`.
+8. `numeric()` columns read and write strings such as '19.90'.
+9. Bind a list in raw SQL with `sql.param([...])`. Drizzle expands a plain array into separate parameters.
+10. Call `await db.close()` when a script or test ends.
+
+## Errors and fixes
+
+| Message contains | Fix |
+| --- | --- |
+| `drizzle() needs a path, a config or a client` | The argument is undefined or has no `connection` or `client` |
+| `received a DuckDBInstance` | Pass `await instance.connect()` or `createDuckDBConnectionPool(instance)` |
+| `DuckDB option "motherduck_token" is undefined` | Set the environment variable the option reads |
+| `Table with name ... does not exist` | Create the table with DDL or `migrate()` |
+| `Postgres JSON/JSONB columns are not supported` | Use `duckDbJson()` |
+| `Do not know how to serialize a BigInt` | Use `countN()` or `sumN()`, or add `.mapWith(Number)` |
+| `DuckDB aborted the transaction because a statement inside it failed` | Read `error.cause`, and let the error leave the callback |
+| `This connection is streaming a result` | Finish or break the `executeBatches()` loop before the next query on that connection |
+| `Can't open a connection to same database file with a different configuration` | Use the same `options` for every `drizzle()` call on a path |
+| `Could not set lock on file` | Another process has the file open. Close it, or use one server process |
+| `appendRows(): column "..." was left out` | Set the column in every row, or use `db.insert()` |
+| `must appear in the GROUP BY clause` | Add the column to `groupBy()` or wrap it in `anyValue()`. To group by an expression with parameters, alias it with `.as('name')` and group by the alias |
+
+More at https://leonardovida.github.io/drizzle-duckdb/reference/troubleshooting
 
 ## Installation
 
@@ -12,14 +42,16 @@ Drizzle DuckDB (`@duckdbfan/drizzle-duckdb`) is a DuckDB dialect adapter for Dri
 npm install @duckdbfan/drizzle-duckdb@next drizzle-orm@rc @duckdb/node-api
 ```
 
+- Find the installed version with `node -p "require('@duckdbfan/drizzle-duckdb/package.json').version"`. This file ships with it, at `node_modules/@duckdbfan/drizzle-duckdb/docs/llms.txt`.
 - Peer `drizzle-orm`: `>=1.0.0-rc.5 <=1.0.0-rc.99 || >=1.0.0 <2.0.0`, so release candidates from rc.5 and 1.x releases. npm snapshot builds such as 1.0.0-rc.4-5d5b77c do not match. drizzle-orm 1.0 is a release candidate, and npm `latest` still installs 0.45, so install it with the `rc` tag.
-- Peer `@duckdb/node-api` (required): 1.4.4 or newer, below 1.6.0, including `-r.N` builds such as 1.4.4-r.1 and 1.5.6-r.1. The repository develops against 1.5.6-r.1.
+- Peer `@duckdb/node-api` (required): 1.4.4 or newer and below 1.6.0, or 2.0.1 or newer and below 2.1.0, including `-r.N` builds such as `1.4.4-r.1`, `1.5.6-r.2` and `2.0.1-r.1`. 2.0.0 is excluded because MotherDuck rejects DuckDB 2.0.0 clients. The repository develops against `2.0.1-r.1`.
 - Node.js 22 or newer. Bun also works.
 
 ## Quick Start
 
 ```typescript
 import { drizzle } from '@duckdbfan/drizzle-duckdb';
+import { sql } from 'drizzle-orm';
 import { pgTable, integer, text } from 'drizzle-orm/pg-core';
 
 const users = pgTable('users', {
@@ -27,24 +59,32 @@ const users = pgTable('users', {
   name: text('name').notNull(),
 });
 
-// Connection string: async, creates a pool of 4 connections by default
 const db = await drizzle(':memory:');
-
-const allUsers = await db.select().from(users);
-
-// Closes the pool and the DuckDB instance
-await db.close();
+try {
+  // pgTable describes a table. Run DDL or migrate() to create it.
+  await db.execute(sql`create table users(id integer primary key, name text not null)`);
+  await db.insert(users).values({ id: 1, name: 'Ada' });
+  const [user] = await db.select().from(users);
+  console.log(user?.name); // Ada
+} finally {
+  await db.close();
+}
 ```
 
 ## Choosing an API
 
-- Read rows with typed columns: `db.select().from(table)`. Raw `db.execute(sql)` returns undecoded values (bigint counts, interval objects).
-- Write a few rows, or need RETURNING or ON CONFLICT: `db.insert(table).values(rows)`.
-- Load thousands of rows: `db.appendRows(table, rows)`. About 20 times faster than insert for 10,000 rows.
-- Read a large result: `db.executeBatches(sql)` streams chunks instead of building one array.
-- Run queries in parallel: use the default pool. One connection runs one query at a time.
-- Compare a Date with a TIMESTAMPTZ column: use typed operators such as `gte(column, date)`, or set `dateParams: 'timestamptz'` before writing ``sql`${column} >= ${date}` ``.
-- Store JSON: `duckDbJson()`, never pg `json()` or `jsonb()`.
+| Goal | Use |
+| --- | --- |
+| Read typed rows | `db.select().from(table)` |
+| Run SQL the builder cannot express | `db.execute(sql)`, which returns undecoded values |
+| Write rows, with RETURNING or ON CONFLICT | `db.insert(table).values(rows)` |
+| Load thousands of rows | `db.appendRows(table, rows)`, which appends all rows or none |
+| Read a large result | `db.executeBatches(db.select().from(table))`, which yields typed batches |
+| Grouped totals | `olap(db).from(t).groupBy({ key: t.column }).measures({ total: sumN(t.amount) }).run()` |
+| Read Parquet, CSV or JSON files | ``db.execute(sql`select * from ${readParquet('./data/*.parquet')}`)`` |
+| Tables that already exist | `npx duckdb-introspect --url ./app.duckdb --out ./schema.ts` |
+| Run queries in parallel | The default pool. One connection runs one query at a time |
+| Compare a Date with a TIMESTAMPTZ column | `gte(column, date)`, or `dateParams: 'timestamptz'` for ``sql`${column} >= ${date}` `` |
 
 ## drizzle() Forms
 
@@ -56,11 +96,10 @@ await db.close();
 ## Configuration
 
 - `logger`: `true` or a Drizzle `Logger`.
-- `relations`: the result of drizzle-orm 1.0 `defineRelations()`, for `db.query`. Relational queries work: `findMany` returns an array, `findFirst` returns an object or undefined, `with:` loads relations, and `where`/`orderBy` take objects such as `{ id: 1 }`. The `schema` and `casing` options were removed with drizzle-orm 1.0 and throw. Set casing with `snakeCase.table()` from `drizzle-orm/pg-core`.
+- `relations`: the result of drizzle-orm 1.0 `defineRelations()`, for `db.query`. Relational queries work: `findMany` returns an array, `findFirst` returns an object or undefined, `with:` loads relations, and `where`/`orderBy` take objects such as `{ id: 1 }`. The `schema` and `casing` options were removed with drizzle-orm 1.0 and throw. Set casing on table definitions with `snakeCase.table()` or `camelCase.table()` from `drizzle-orm/pg-core`. Drizzle's `cache` option is not applied.
 - `pool`: preset name ('pulse' 4, 'standard' 6, 'jumbo' 8, 'mega' 12, 'giga' 16, 'local' 8, 'memory' 4), an object `{ size, acquireTimeout, maxWaitingRequests, maxLifetimeMs, idleTimeoutMs }`, or `false` for one connection. Default size 4. `acquireTimeout` defaults to 30000 ms, and 0 or Infinity means no timeout. `maxWaitingRequests` defaults to 100 and must be a non-negative integer or Infinity. Negative or NaN values throw. Applies only to the connection-string and `{ connection }` forms.
 - `dateParams`: 'timestamp' (default) or 'timestamptz'. The DuckDB type of a bare Date parameter, one written into a sql template without a column. See Parameter Binding.
 - `decimalMode`: 'number' (default) or 'string'. 'string' reads every DECIMAL as exact text in raw, streaming, columnar and nested reads.
-- `casing`: 'snake_case' or 'camelCase' maps TypeScript keys to column names, as in other Drizzle drivers. Drizzle's `cache` option is not applied.
 - `ducklake`: `{ catalog, alias?, use?, install?, load?, attachOptions? }`. Attaches a DuckLake catalog on every connection. A local catalog (`:memory:`, a `duckdb:` or `file:` catalog, or a file path without a scheme such as `meta.db`) defaults to a pool of size 1 when `pool` is not set. A bare name such as `my_lake` is a secret name, not local. Larger pools work in one process and log a warning for local catalogs. Connection setup throws when the alias already names a different database, for example a main file named `ducklake.duckdb`. Pooled connections are set up on first use, so attach errors surface on the first query. `attachOptions.metaParameters` (`Record<string, string>`) emits `META_<KEY>` options. Numeric attach options must be non-negative integers.
 - `rejectStringArrayLiterals`: throw when a parameter without column information (plain sql template value, sql.param, bare sql.placeholder) looks like a Postgres array literal such as '{1,2,3}'. Default false: such a parameter is converted to a list when it parses as one, and a warning goes to the logger once per session. Strings bound to a column are always stored as written.
 - `arrayLiteralWarning`: callback that receives that warning instead of the logger.
@@ -69,13 +108,18 @@ await db.close();
 
 Everything from Drizzle's PgAsyncDatabase, plus:
 
-- `db.executeBatches(sql, { rowsPerChunk })`: async generator of row-object chunks (default 100,000 rows per chunk). While the loop is open, other queries on the same connection (a single connection, or `tx` in a transaction) throw "This connection is streaming a result from executeBatches()". Pools outside a transaction use other connections.
-- `db.executeBatchesRaw(sql, { rowsPerChunk })`: chunks of `{ columns, rows }` with array rows.
-- `db.executeArrow(sql)`: column-major result such as `{ a: [1], b: ['x'] }`. Duplicate column names get suffixes like execute() (`a`, `a_1`). Returns an Arrow table only if the client exposes an Arrow API, which `@duckdb/node-api` does not.
-- `db.appendRows(table, rows)` and `tx.appendRows(table, rows)`: append rows with DuckDB's appender and return the row count. Row keys match `db.insert()`, and missing keys take the column default. No RETURNING or ON CONFLICT. Throws for SQL values, duckDbStruct and duckDbUnion values, empty lists, lists or maps of objects or Buffers, tables with generated columns, and pg_duckdb clients. Outside a transaction a failure can leave earlier rows of the batch in the table.
+- `db.executeBatches(query, { rowsPerChunk })`: async generator of row batches (default 100,000 rows each). A query builder yields the typed, decoded rows of an awaited select. A sql template or string yields undecoded row objects. While the loop is open, other queries on the same connection (a single connection, or `tx` in a transaction) throw "This connection is streaming a result from executeBatches()". Pools outside a transaction use other connections.
+- `db.executeBatchesRaw(query, { rowsPerChunk })`: batches of `{ columns, rows }` with undecoded positional rows.
+- `db.executeArrow(query)`: undecoded column arrays such as `{ a: [1], b: ['x'] }`. Duplicate column names get suffixes like execute() (`a`, `a_1`). Returns an Arrow table only if the client exposes an Arrow API, which `@duckdb/node-api` does not.
+- `db.appendRows(table, rows)` and `tx.appendRows(table, rows)`: append rows with DuckDB's appender and return the row count. Row keys match `db.insert()`, and missing keys take a constant column default. Throws for:
+  - a missing column whose default is not constant, such as nextval() or a random value
+  - SQL expressions, duckDbStruct, duckDbVariant and duckDbUnion values, and lists or maps of objects or Buffers
+  - tables with generated columns, and pg_duckdb clients
+  - It has no RETURNING or ON CONFLICT. If a row fails, no rows are appended.
 - `db.close()`: closes the pool or connection and the instance created by the connection-string forms. It interrupts running queries, waits up to 5 seconds for them to settle, then disconnects. Interrupted and later queries reject with "DuckDB connection is closed..." or "DuckDB connection pool is closed".
 - `db.$client` (connection or pool) and `db.$instance` (DuckDBInstance for connection-string forms).
 - `db.transaction(fn)`: pins one pooled connection for the whole transaction. DuckDB has no SET TRANSACTION, so passing a second argument (transaction config) rejects before the transaction begins.
+- Keep transaction handles, prepared queries created on tx, and transaction streams inside the callback. Use tx.transaction() for nested work.
 
 ## DuckDB-Specific Column Types
 
@@ -83,19 +127,21 @@ Import from '@duckdbfan/drizzle-duckdb' (browser-safe copies in '@duckdbfan/driz
 
 - duckDbList: variable length arrays (LIST)
 - duckDbArray: fixed length arrays (ARRAY)
-- duckDbStruct: named field structures (STRUCT)
+- duckDbStruct: named field structures (STRUCT). Fields missing from a value are stored as NULL.
 - duckDbUnion: tagged values (UNION). Values are `{ tag, value }` objects for both reads and writes.
-- duckDbMap: key-value pairs (MAP). Reads return `[{ key, value }]` entries at runtime even though the TypeScript type is a Record. Use `Object.fromEntries` to convert.
+- duckDbVariant<T>(name) stores mixed values with native types. Use db.insert() and a client supporting VARIANT reads. DuckDB 2.0 also supports duckDbTimestamp(name, { duckDbType: 'TIMESTAMPTZ_NS', mode: 'string' }) for exact UTC instants.
+- duckDbMap: key-value pairs (MAP). Default reads return `[{ key, value }]` entries at runtime even though the TypeScript type is a Record. Pass `{ mode: 'object' }` to decode directly into a plain object. Writes accept an object, a JS Map or such entries.
 - duckDbJson: JSON data (use instead of pg json/jsonb). A JS string is sent as raw JSON text, so pass `JSON.stringify('hello')` to store a JSON string.
 - duckDbTimestamp: timestamps. Binds natively on Node.js. Uses SQL literals on Bun, when DRIZZLE_DUCKDB_FORCE_LITERAL_TIMESTAMPS is set, or with `bindMode: 'literal'`. Both paths store the same value: strings without an offset are UTC, and a naive TIMESTAMP string with an offset is converted to UTC. `mode: 'string'` returns DuckDB text, '2024-01-15 10:30:00' for TIMESTAMP (no offset) and '2024-01-15 10:30:00+00' for TIMESTAMPTZ (UTC).
 - duckDbInterval: reads return DuckDB interval text such as '02:30:00', not an object.
 - duckDbBlob: reads return a Buffer.
 - duckDbDate, duckDbTime, duckDbInet
-- Lists, arrays and maps of structs, Buffers or `[[]]` are sent as typed SQL literals. A Date or Buffer inside a struct, list or map literal becomes a typed timestamp or BLOB literal.
+- Lists, arrays and maps of structs or Buffers are sent as typed SQL literals. Empty and nested empty lists bind as parameters. A Date or Buffer inside a struct, list or map literal becomes a typed timestamp or BLOB literal.
 - numeric() columns return exact DECIMAL strings, such as '19.90'.
 
 ## Parameter Binding
 
+- Native bigint parameters, including list and struct members, must fit a signed 128-bit HUGEINT. For larger unsigned values use a decimal string cast to UHUGEINT or appendRows() with a UHUGEINT column.
 - Integers in the 32-bit range bind as INTEGER, larger integers as BIGINT, integers beyond Number.MAX_SAFE_INTEGER as DOUBLE, other numbers as DOUBLE, and JS bigint as HUGEINT.
 - A bare Date binds as a naive TIMESTAMP holding its UTC time. DuckDB reads it in the session TimeZone when comparing with TIMESTAMPTZ, so ``sql`${tzColumn} >= ${date}` `` is wrong unless the session zone is UTC. With `dateParams: 'timestamptz'` it binds as a TIMESTAMPTZ instant. Typed operators and column values are correct either way. An invalid Date throws "Invalid Date parameter: cannot bind an invalid Date".
 - Buffer and Uint8Array bind as BLOB.
@@ -105,14 +151,14 @@ Import from '@duckdbfan/drizzle-duckdb' (browser-safe copies in '@duckdbfan/driz
 
 ## Results
 
-- Each column is converted on its own. TIMESTAMP_NS, TIMETZ and TIME_NS columns come back as DuckDB text, other columns keep their JS values (BLOB as Buffer, BIGINT and HUGEINT as bigint, DATE as Date).
+- Each column is converted on its own. TIMESTAMP_NS, TIMESTAMPTZ_NS (2.0), TIMETZ and TIME_NS columns come back as DuckDB text, other columns keep their JS values (BLOB as Buffer, BIGINT and HUGEINT as bigint, DATE as Date).
 - Infinite values read as the strings 'infinity' and '-infinity' for DATE and timestamp columns, also in `mode: 'date'` columns.
 - pg-core `date()` in string mode prints DuckDB's text, such as '10000-01-01' and '0044-03-15 (BC)'.
 - Relational queries (`db.query` with `with:`) build nested rows as DuckDB structs and lists, not JSON. Nested columns decode through their column definitions, so `bigint({ mode: 'bigint' })` and numeric() stay exact, and a nested DECIMAL extra follows `decimalMode`.
 - Raw db.execute() results have no column decoders. COUNT(*) and integer SUM return bigint, INTERVAL returns { months, days, micros }.
 - A SQL field uses its own .mapWith() decoder even when it mentions a DuckDB column. Only a bare ``sql`${column}` `` without mapWith uses the column decoder.
 - Subquery (.as()), CTE ($with) and view fields render qualified by their alias, such as "sq"."id", so joins on shared column names are not ambiguous.
-- For hand-written SQL, bare columns in JOIN ON clauses are qualified when the source is clear. Ambiguous cases are left unchanged, and USING columns are never qualified.
+- Qualify JOIN columns in raw SQL. The legacy heuristic is opt-in with `qualifyRawJoinColumns: true`.
 - array_lower(a, 1) and array_upper(a, 1) are rewritten anywhere in a statement. generate_series aliases used as columns are rewritten, and WITH clauses inside UNION arms are hoisted (keeping RECURSIVE).
 
 ## Array Query Helpers
@@ -124,31 +170,70 @@ Import from '@duckdbfan/drizzle-duckdb' (browser-safe copies in '@duckdbfan/driz
 
 ## OLAP Helpers
 
-- Numeric aggregates: sumN, avgN, countN, sumDistinctN return numbers. Drizzle's sum() and avg() return strings, and raw count(*) or integer sum return bigint.
+- Numeric aggregates: sumN, avgN, countN, sumDistinctN return numbers. Without rows the sums and averages are null at runtime, as in SQL. Drizzle's sum() and avg() return strings, and raw count(*) or integer sum return bigint.
 - percentileCont, median, anyValue
 - Window helpers: rowNumber, rank, denseRank, lag, lead. Options take partitionBy and orderBy. Without options they emit `over ()`.
-- `olap(db).from(table).groupBy([...]).measures({...}).run()` builder
+- `olap(db).from(table).groupBy({ region: t.region }).measures({ total: sumN(t.amount) }).run()` returns typed rows with those keys. `groupBy([t.region])` names the key `table.region` and returns untyped rows. Add `.selectNonAggregates(fields, { anyValue: true })` for other columns, `.orderBy(...)`, and `.build()` instead of `.run()` to extend the select.
 - Lance search: lanceVectorSearch, lanceFts, lanceHybridSearch
+
+## File Readers
+
+- readParquet, readCsv, readJson and readAvro take a path, a glob or a list of paths, and return a table source for a sql template. They work on local DuckDB and MotherDuck.
+- Pass DuckDB reader options in `named`: `readCsv('./a.csv', { named: { delim: ';', header: true } })`. A parameter given twice throws.
+- `mdRun: 'local' | 'remote' | 'auto'` places the scan and needs MotherDuck.
+- They are the same functions as motherDuckReadParquet, motherDuckReadCsvAuto, motherDuckReadJsonAuto and motherDuckReadAvro.
+- motherDuckTableFunction(name, args, options) covers the other allowed scan functions, such as ducklake_table_changes, parquet_page_index, read_single_parquet_file (also csv, json and avro) and the iceberg_* metadata functions. Those added in DuckDB 2.0.1 need a 2.0.1 client.
 
 ## MotherDuck Helpers
 
-- Metadata and Dives table functions: mdAccessTokens(), mdListDives(), mdGetDive(), mdCreateDive(), mdUpdateDiveMetadata(), mdUpdateDiveContent(), mdUpdateDiveStatus(), mdDeleteDive(), mdListDiveVersions(), mdGetDiveVersion(). Dive listing and version rows may include required_resources. Dive summary rows carry status (draft, ready, endorsed or archived). mdCreateDive() and mdUpdateDiveContent() accept requiredResources as { url, alias } objects.
-- mdListFiles(path, { limit }) lists one level of an s3:// or azure:// path with MotherDuck secrets.
-- Session identity scalars: mdCurrentEmail(), mdSessionRoles(), mdIsRoleInSession(role or roles).
-- Role introspection table functions, callable from SELECT and by read-only callers: mdListRoles() (SHOW ALL ROLES), mdListRoleMembers(role) (SHOW USERS OF ROLE and SHOW ROLES OF ROLE in one layout with member_type, member_name, email, is_service_account, role_type, granted_at), mdListRolesGrantedToUser(user) and mdListRolesGrantedToRole(role) (role_name, role_type, is_direct, granted_at). Filter mdListRoleMembers() on email to find a username.
-- Flight table functions: mdListFlights(), mdCreateFlight(), mdGetFlight(), mdUpdateFlight(), mdDeleteFlight(), mdRunFlight(), mdCancelFlightRun(), mdListFlightRuns(), mdGetFlightRun(), mdGetFlightLogs(), mdListFlightVersions(), mdGetFlightVersion(). mdGetFlightLogs() accepts limit, offset, and asc or desc order. mdCreateFlight() and mdUpdateFlight() accept maxRuntimeSec and instanceType (F4, F8, F16 or F32, limited by plan). Flight version rows carry instance_type. Flight run rows carry started_by_id and started_by_name, NULL for scheduled runs. mdListFlights() accepts ownerOnly. mdRunFlight() also runs Flights another user gave you run access on, as the owner. mdListFlights() does not list Flights you hold only run access on. With run access alone, mdGetFlightRun() reads the runs you started, while mdListFlightRuns() and mdGetFlightLogs() stay limited to the owner and organization admins. mdCreateFlight() and mdUpdateFlight() accept metadata: { chart }, where an empty chart clears it and a null chart leaves it unchanged. MotherDuck rejects an mdUpdateFlight() call whose only field is metadata {} or { chart: null }, because that metadata changes nothing. mdGetFlightVersion() returns it in a metadata MAP column, so select metadata['chart']. mdListFlightGrantees(flightId) lists grantee_name, grantee_type and privilege, as SHOW GRANTS ON FLIGHT does. Version 3.0 removed the aliases mdFlights(), mdFlightRuns(), mdFlightLogs(), mdFlightVersions() and the mdJobs() family.
-- Flight helper optional fields use undefined to omit a parameter and null to emit SQL NULL. Config keys must not be empty, cannot contain = or NULL bytes, and cannot use reserved names MOTHERDUCK_TOKEN, MOTHERDUCK_FLIGHTS_RUN, MOTHERDUCK_FLIGHT_ID, MOTHERDUCK_FLIGHT_RUN_ID or MOTHERDUCK_HOST. An empty config object emits a typed empty MAP and an empty flightSecretNames array emits a typed empty VARCHAR[] list. Flight secret params are exposed as <SECRET_NAME>_<KEY> environment variables.
-- File scans with run placement: motherDuckReadParquet, motherDuckReadCsvAuto, motherDuckReadJsonAuto, motherDuckTableFunction.
-- mdPromptJev(input, options): builds a prompt_jev call with the question settings as SQL constants. Needs a @duckdb/node-api 1.5.5 client. Modes: instructions alone (yes or no probability), choice, score, noul, multipleChoice, box, or a questions record. The input is text, image bytes (a Uint8Array sent as a bare BLOB named image), one { image, name?, format? } image, or a list of { name, image, format } images. A SQL expression alone is text, so wrap a BLOB column as { image: column }. Constant images must be under 4 MiB, column and read_blob images under 8 MiB. box and box questions need image input, and batchSize is not allowed with images. The SQL result type follows the options. It throws on missing or empty instructions, an empty questions record, empty criteria lists, and choice or score questions without criteria.
-- mdPrompt(input, options): builds prompt() with model, temperature, reasoningEffort, struct, structDescr, jsonSchema or returnType inlined as constants. Pass the decoded type as a generic for structured output.
-- duckLakeMergeAdjacentFiles(catalog, options): compacts DuckLake data files. newerThan and olderThan work on MotherDuck DuckLake only.
+These need a MotherDuck connection. Table functions go in a sql template, such as ``sql`select * from ${mdListDives({ limit: 10 })}` ``. Optional fields use undefined to omit a parameter and null to send SQL NULL. Full reference: https://leonardovida.github.io/drizzle-duckdb/api/olap-helpers
+
+Dives and Guides:
+
+- mdListDives(), mdGetDive(), mdCreateDive(), mdUpdateDiveMetadata(), mdUpdateDiveContent(), mdUpdateDiveStatus(), mdDeleteDive(), mdListDiveVersions(), mdGetDiveVersion(), mdListDiveGrantees().
+- New Dives are private to their owner. mdListDives({ includeOrgShares: true }) adds Dives shared with the caller. Share one with GRANT READ ON DIVE.
+- Dive rows carry status (draft, ready, endorsed or archived). mdCreateDive() and mdUpdateDiveContent() accept requiredResources as { url, alias } objects.
+- mdListGuides({ topic, reference, limit, offset }), mdGetGuide(id, version?), mdListGuideVersions(id), mdListGuideGrantees(id).
+
+Flights:
+
+- mdListFlights(), mdCreateFlight(), mdGetFlight(), mdUpdateFlight(), mdDeleteFlight(), mdRunFlight(), mdCancelFlightRun(), mdListFlightRuns(), mdGetFlightRun(), mdGetFlightLogs(), mdListFlightVersions(), mdGetFlightVersion(), mdListFlightGrantees().
+- mdCreateFlight() and mdUpdateFlight() accept maxRuntimeSec, instanceType (F4, F8, F16 or F32, limited by plan) and metadata: { chart }. An empty chart clears it and a null chart leaves it unchanged. An update whose only field is metadata {} or { chart: null } is rejected.
+- Only mdGetFlightVersion() rows include source and dependencies. Type them with MotherDuckFlightVersionRow, and list rows with MotherDuckFlightVersionSummaryRow. Read the chart with metadata['chart'].
+- Run access on another user's Flight allows mdRunFlight(), which runs as the owner, and mdGetFlightRun() for runs you started. Run lists and logs stay limited to the owner and organization admins, and mdListFlights() omits such Flights.
+- Config keys must not be empty, contain = or NULL bytes, or use MOTHERDUCK_TOKEN, MOTHERDUCK_FLIGHTS_RUN, MOTHERDUCK_FLIGHT_ID, MOTHERDUCK_FLIGHT_RUN_ID or MOTHERDUCK_HOST. A secret param is exposed as <SECRET_NAME>_<KEY>.
+- Version 3.0 removed mdFlights(), mdFlightRuns(), mdFlightLogs(), mdFlightVersions() and the mdJobs() family.
+
+GitHub sync and usage, with a current MotherDuck extension for DuckDB 2.0.1:
+
+- mdListGitHubInstallations() lists readable repositories.
+- mdCreateFlightFromGitHub({ github: 'owner/repo@main:flights/daily' }) and mdUpdateFlightFromGitHub({ flightId }) sync once and can post a GitHub check. includeConfig and includeSchedule apply flight.metadata.json and default to false.
+- On update, null or omitted github and name keep the current ones. A missing requirements.txt or chart.mmd clears the dependencies or chart. With includeConfig, missing config and secret names are cleared too.
+- Read the synced commit from origin?.github?.commit_sha.
+- mdFlightUsage() returns one row per reported successful run, with flight_hours. It needs query history access. Use mdListFlightRuns(flightId) for failed runs.
+
+Identity, roles, tokens and files:
+
+- mdCurrentEmail(), mdSessionRoles() and mdIsRoleInSession(role or roles) are scalars.
+- mdListRoles(), mdListRoleMembers(role), mdListRolesGrantedToUser(user), mdListRolesGrantedToRole(role).
+- mdAccessTokens() lists tokens. mdListFiles(path, { limit }) lists one level of an s3:// or azure:// path.
+
+AI functions:
+
+- mdPromptJev(input, options) classifies text or images. It needs a @duckdb/node-api 1.5.5 or newer client. Modes: instructions alone (yes or no probability), choice, score, noul, multipleChoice, box, or a questions record. The SQL result type follows the options.
+- Image input is a Uint8Array, one { image, name?, format? } object or a list of { name, image, format }. A SQL expression alone is text, so wrap a BLOB column as { image: column }. Constant images must be under 4 MiB, column and read_blob images under 8 MiB. box needs image input, and batchSize is not allowed with images.
+- mdPrompt(input, options) builds prompt() with model, temperature, reasoningEffort, struct, structDescr, jsonSchema or returnType. Pass the decoded type as a generic for structured output.
+
+DuckLake:
+
+- duckLakeMergeAdjacentFiles(catalog, options) compacts data files. newerThan and olderThan need MotherDuck DuckLake or the DuckLake extension for DuckDB 2.0.1.
 
 ## Important Notes
 
 - Do NOT use Postgres json or jsonb columns. Use duckDbJson() instead.
-- DuckDB 1.4.x and 1.5.x do not support SAVEPOINT. Nested transactions reuse the outer transaction and mark it for rollback on nested errors.
-- DuckDB aborts the whole transaction when a statement fails at execution time. If the callback catches that error and continues, `db.transaction` rejects with "DuckDB aborted the transaction because a statement inside it failed..." and the statement error as `cause`. No changes are committed. Parser and catalog errors do not abort the transaction.
-- DECIMAL values selected through numeric() columns with db.select() are exact strings. numeric() columns in relational queries are exact strings too. Raw db.execute() results, SQL expressions, streams and executeArrow() read DECIMAL as JavaScript numbers, which can lose precision. Cast to VARCHAR in SQL or set `decimalMode: 'string'` for exact values there.
+- DuckDB 1.x and 2.0 do not support SAVEPOINT. Nested transactions reuse the outer transaction and mark it for rollback on nested errors. The driver sends no SAVEPOINT on DuckDB connections. pg_duckdb clients still probe for it.
+- DuckDB aborts the whole transaction when a statement fails at execution time. If the callback catches that error and continues, `db.transaction` rejects with "DuckDB aborted the transaction because a statement inside it failed..." and the statement error as `cause`. No changes are committed. DuckDB 1.x keeps the transaction open after parser, binder and catalog errors. DuckDB 2.0 aborts it on every failed statement.
+- DECIMAL values selected through numeric() columns with db.select() are exact strings. numeric() columns in relational queries are exact strings too. Raw db.execute() results, SQL expressions, raw SQL streams and executeArrow() read DECIMAL as JavaScript numbers, which can lose precision. Cast to VARCHAR in SQL or set `decimalMode: 'string'` for exact values there.
 - A column type that @duckdb/node-api cannot convert to JavaScript throws an error naming the column. Cast it in SQL.
 - DuckDB runs one query per connection. Use the pool for parallel queries. Temp views and other session state exist only on the connection that created them.
 - DuckDB 1.5 adds VARIANT and built-in GEOMETRY. With @duckdb/node-api 1.5.4-r.1 and newer, VARIANT values materialize into JavaScript values. Project geometry with ST_AsText(...) or ST_AsWKB(...).
@@ -183,14 +268,14 @@ CLI: `bunx duckdb-introspect --url ./my-database.duckdb --out ./drizzle/schema.t
 
 - Generated columns become ``.generatedAlwaysAs(sql`...`)``. Non-literal defaults such as gen_random_uuid() become ``.default(sql`...`)``.
 - Views (includeViews) become `schema.view(name, {...}).existing()`.
-- UTINYINT, USMALLINT and UINTEGER map to integer(). UBIGINT, HUGEINT and UHUGEINT map to bigint({ mode: 'bigint' }). BIGINT maps to bigint({ mode: 'number' }).
+- UTINYINT, USMALLINT and UINTEGER map to integer(). BIGINT, UBIGINT, HUGEINT and UHUGEINT map to bigint({ mode: 'bigint' }) by default. Pass `bigintMode: 'number'` (or `--bigint-mode number`) to map BIGINT to bigint({ mode: 'number' }).
 - CHECK constraints and CREATE INDEX indexes are listed as comments, not emitted.
 - The generated schema does not encode the database. Tables from another database (database or allDatabases) work only after `USE <database>`, and the file flags them with comments.
 - The CLI exits with code 1, without writing, when --database or a --schema does not exist.
 
 ## Other Exports
 
-- DuckDBDialect (the dialect class), DuckDBSelectBuilder (the type db.select() returns), DuckDbMigrationConfig (the migrate() config type), createDuckDBConnectionPool, createPgDuckConnectionPool, configureDuckLake.
+- DuckDBDialect (the dialect class, whose sqlToQuery() renders SQL without a connection), DuckDBSelectBuilder (the type db.select() returns), DuckDbMigrationConfig (the migrate() config type), createDuckDBConnectionPool, createPgDuckConnectionPool, configureDuckLake.
 
 ## MotherDuck Connection
 
@@ -198,7 +283,7 @@ CLI: `bunx duckdb-introspect --url ./my-database.duckdb --out ./drizzle/schema.t
 const db = await drizzle({
   connection: {
     path: 'md:',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
   pool: 'standard',
 });

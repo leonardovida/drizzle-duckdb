@@ -267,7 +267,7 @@ import { DuckDBInstance } from '@duckdb/node-api';
 import { createDuckDBConnectionPool, drizzle } from '@duckdbfan/drizzle-duckdb';
 
 const instance = await DuckDBInstance.create('md:', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
+  motherduck_token: process.env.MOTHERDUCK_TOKEN!,
 });
 const pool = createDuckDBConnectionPool(instance, {
   size: 8,
@@ -356,6 +356,7 @@ Options for schema introspection:
 
 ```typescript
 const result = await introspect(db, {
+  bigintMode: 'bigint',
   database: 'my_database',
   schemas: ['main', 'analytics'],
   includeViews: true,
@@ -364,6 +365,14 @@ const result = await introspect(db, {
   importBasePath: '@duckdbfan/drizzle-duckdb/helpers',
 });
 ```
+
+### bigintMode
+
+Output mode for `BIGINT` columns.
+
+| Type                   | Default    | Description                              |
+| ---------------------- | ---------- | ---------------------------------------- |
+| `'bigint' \| 'number'` | `'bigint'` | Use JS `bigint` or `number` for `BIGINT` |
 
 ### database
 
@@ -447,7 +456,7 @@ MOTHERDUCK_TOKEN=your_token_here
 
 ```typescript
 const instance = await DuckDBInstance.create('md:', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
+  motherduck_token: process.env.MOTHERDUCK_TOKEN!,
 });
 ```
 

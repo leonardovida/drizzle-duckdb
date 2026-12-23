@@ -12,13 +12,14 @@ import type {
 } from 'drizzle-orm/pg-core';
 import type { AnyRelations, EmptyRelations } from 'drizzle-orm/relations';
 import type { DrizzleConfig } from 'drizzle-orm/utils';
-import type { SQL, SQLWrapper } from 'drizzle-orm/sql/sql';
+import type { SQLWrapper } from 'drizzle-orm/sql/sql';
 import type { InferInsertModel } from 'drizzle-orm/table';
 import type { WithSubquery } from 'drizzle-orm/subquery';
 import type {
   DuckDBClientLike,
   DuckDBQueryResultHKT,
   DuckDBTransaction,
+  TypedRowsQuery,
 } from './session.ts';
 import { DuckDBSession } from './session.ts';
 import { DuckDBDialect } from './dialect.ts';
@@ -87,18 +88,32 @@ export class DuckDBDriver {
 export interface DuckDBConnectionConfig {
   /** Database path: ':memory:', './file.duckdb', 'md:', 'md:database' */
   path: string;
-  /** DuckDB instance options (e.g., motherduck_token) */
+  /**
+   * DuckDB instance options, such as `motherduck_token` or `threads`. Values
+   * are strings. An `undefined` value throws, so an unset environment variable
+   * is reported by name.
+   */
   options?: Record<string, string>;
 }
 
 export interface DuckDBDrizzleConfig<
   TRelations extends AnyRelations = EmptyRelations,
 > extends Pick<DrizzleConfig<TRelations>, 'logger' | 'relations'> {
+  /**
+   * Throw when a parameter without column information looks like a Postgres
+   * array literal, such as '{1,2,3}'. By default it is converted to a list
+   * and a warning is logged once.
+   */
   rejectStringArrayLiterals?: boolean;
+  /** Receives the array literal warning instead of the logger. */
   arrayLiteralWarning?: (query: string) => void;
   /** Opt into legacy heuristic qualification of raw SQL join operands. */
   qualifyRawJoinColumns?: boolean;
-  /** Opt into exact DECIMAL strings across execution paths. */
+  /**
+   * How DECIMAL values read outside `numeric()` columns. The default 'number'
+   * can round. 'string' keeps every digit in raw, streamed, columnar and
+   * nested reads. `numeric()` columns are exact strings in both modes.
+   */
   decimalMode?: 'number' | 'string';
   /**
    * How a bare `Date` parameter binds, as in sql`${new Date()}`. The default
@@ -107,9 +122,13 @@ export interface DuckDBDrizzleConfig<
    * 'timestamptz' binds the instant instead. Typed columns are not affected.
    */
   dateParams?: DateParamType;
-  /** Pool configuration. Use preset name, size config, or false to disable. */
+  /**
+   * Connection pool for the path and `{ connection }` forms: a preset name,
+   * `{ size, ... }`, or `false` for a single connection. Defaults to 4
+   * connections, because DuckDB runs one query at a time on each.
+   */
   pool?: DuckDBPoolConfig | PoolPreset | false;
-  /** Optional DuckLake configuration */
+  /** Attach a DuckLake catalog on every connection. */
   ducklake?: DuckLakeConfig;
 }
 
@@ -130,7 +149,8 @@ export interface DuckDBDrizzleConfigWithClient<
 /** Check if a value looks like a config object (not a client) */
 function isConfigObject(data: unknown): data is Record<string, unknown> {
   if (typeof data !== 'object' || data === null) return false;
-  if (data.constructor?.name !== 'Object') return false;
+  // Object.create(null) has no constructor and is a plain object too.
+  if ((data.constructor?.name ?? 'Object') !== 'Object') return false;
   if (
     'connection' in data ||
     'client' in data ||
@@ -165,6 +185,53 @@ function assertNoRemovedOptions(config: object): void {
   }
 }
 
+const DRIZZLE_FORMS =
+  "Use await drizzle(':memory:'), await drizzle('./app.duckdb'), await drizzle({ connection: { path, options } }) or drizzle(client).";
+
+/** A path that is not a string would fail inside node-api without naming it. */
+function assertConnectionPath(path: unknown): asserts path is string {
+  if (typeof path !== 'string') {
+    throw new Error(
+      `drizzle() needs a database path, but connection.path is ${path === null ? 'null' : typeof path}. ${DRIZZLE_FORMS}`
+    );
+  }
+}
+
+/** node-api reports these only as "Failed to set config". */
+function assertInstanceOptions(
+  options: Record<string, unknown> | undefined
+): void {
+  for (const [name, value] of Object.entries(options ?? {})) {
+    if (value === undefined || value === null) {
+      throw new Error(
+        `DuckDB option "${name}" is ${String(value)}. If it comes from an environment variable, check that the variable is set.`
+      );
+    }
+  }
+}
+
+/**
+ * Reject values that are not a connection, pool or pg_duckdb client. They
+ * would otherwise build a database whose first query fails without a hint.
+ */
+function assertClient(client: unknown): asserts client is DuckDBClientLike {
+  if (typeof client === 'object' && client !== null) {
+    const candidate = client as Record<string, unknown>;
+    if (['acquire', 'run', 'query'].some((m) => m in candidate)) return;
+    if (
+      typeof candidate.connect === 'function' &&
+      typeof candidate.closeSync === 'function'
+    ) {
+      throw new Error(
+        'drizzle() received a DuckDBInstance, which cannot run queries. Pass drizzle(await instance.connect()) for one connection or drizzle(createDuckDBConnectionPool(instance)) for a pool.'
+      );
+    }
+  }
+  throw new Error(
+    `drizzle() needs a path, a config or a client, but received ${client === null ? 'null' : typeof client}. ${DRIZZLE_FORMS}`
+  );
+}
+
 interface ResolvedConnectionTarget<
   TRelations extends AnyRelations = EmptyRelations,
 > {
@@ -195,6 +262,8 @@ function resolveConnectionTarget(
     };
   }
 
+  assertConnectionPath(connection?.path);
+  assertInstanceOptions(connection.options);
   return {
     path: connection.path,
     instanceOptions: connection.options,
@@ -234,22 +303,24 @@ function resolveDrizzleTarget<TRelations extends AnyRelations = EmptyRelations>(
 
     if ('client' in clientOrConfigOrPath) {
       const { client, ...restConfig } = clientOrConfigOrPath;
+      assertClient(client);
 
       return {
         kind: 'client',
-        client: client as DuckDBClientLike,
+        client,
         config: restConfig as DuckDBDrizzleConfig<TRelations>,
       };
     }
 
     throw new Error(
-      'Invalid drizzle config: either connection or client must be provided'
+      `Invalid drizzle config: either connection or client must be provided. ${DRIZZLE_FORMS}`
     );
   }
 
+  assertClient(clientOrConfigOrPath);
   return {
     kind: 'client',
-    client: clientOrConfigOrPath as DuckDBClientLike,
+    client: clientOrConfigOrPath,
     config,
   };
 }
@@ -406,28 +477,56 @@ async function createFromConnectionString<
   }
 }
 
-// Overload 1: Connection string (async, auto-pools)
+/**
+ * Open a DuckDB database. Returns a promise and creates a connection pool.
+ * Call `await db.close()` when done.
+ *
+ * @param connectionString ':memory:', './app.duckdb', 'md:' or 'md:database'.
+ * @example
+ * const db = await drizzle('./app.duckdb');
+ */
 export function drizzle<TRelations extends AnyRelations = EmptyRelations>(
   connectionString: string
 ): Promise<DuckDBDatabase<TRelations>>;
 
-// Overload 2: Connection string + config (async, auto-pools)
+/**
+ * Open a DuckDB database with options.
+ *
+ * @example
+ * const db = await drizzle(':memory:', { pool: { size: 8 }, logger: true });
+ */
 export function drizzle<TRelations extends AnyRelations = EmptyRelations>(
   connectionString: string,
   config: DuckDBDrizzleConfig<TRelations>
 ): Promise<DuckDBDatabase<TRelations>>;
 
-// Overload 3: Config with connection (async, auto-pools)
+/**
+ * Open a DuckDB database with instance options, such as a MotherDuck token.
+ *
+ * @example
+ * const db = await drizzle({
+ *   connection: { path: 'md:my_db', options: { motherduck_token: token } },
+ * });
+ */
 export function drizzle<TRelations extends AnyRelations = EmptyRelations>(
   config: DuckDBDrizzleConfigWithConnection<TRelations>
 ): Promise<DuckDBDatabase<TRelations>>;
 
-// Overload 4: Config with explicit client (sync)
+/**
+ * Wrap a client you created: a connection, a pool or a pg_duckdb client.
+ * Returns the database directly, not a promise.
+ */
 export function drizzle<TRelations extends AnyRelations = EmptyRelations>(
   config: DuckDBDrizzleConfigWithClient<TRelations>
 ): DuckDBDatabase<TRelations>;
 
-// Overload 5: Explicit client (sync, backward compatible)
+/**
+ * Wrap a client you created: a connection, a pool or a pg_duckdb client.
+ * Returns the database directly, not a promise.
+ *
+ * @example
+ * const db = drizzle(await instance.connect());
+ */
 export function drizzle<TRelations extends AnyRelations = EmptyRelations>(
   client: DuckDBClientLike,
   config?: DuckDBDrizzleConfig<TRelations>
@@ -491,11 +590,14 @@ export class DuckDBDatabase<
     this.$with = new DuckDBQueryBuilder(dialect).$with;
   }
 
-  /**
-   * Close the database connection pool and instance.
-   * Should be called when shutting down the application.
-   */
-  async close(): Promise<void> {
+  private closing?: Promise<void>;
+
+  /** Close the client and instance once, even across concurrent shutdown hooks. */
+  close(): Promise<void> {
+    return (this.closing ??= this.closeResources());
+  }
+
+  private async closeResources(): Promise<void> {
     let firstError: unknown;
 
     try {
@@ -568,21 +670,51 @@ export class DuckDBDatabase<
     return this.selectMethods().selectDistinctOn(on, fields);
   }
 
+  /**
+   * Stream a query in batches of rows instead of building one large array. A
+   * query builder yields the same typed, decoded rows as awaiting it. Raw SQL
+   * yields undecoded rows, as `execute()` does. The connection stays busy
+   * until the loop ends.
+   *
+   * @example
+   * for await (const rows of db.executeBatches(db.select().from(events), {
+   *   rowsPerChunk: 10_000,
+   * })) {
+   *   await handle(rows);
+   * }
+   */
+  executeBatches<TRow>(
+    query: TypedRowsQuery<TRow>,
+    options?: ExecuteInBatchesOptions
+  ): AsyncGenerator<TRow[], void, void>;
   executeBatches<T extends RowData = RowData>(
-    query: SQL,
+    query: SQLWrapper | string,
+    options?: ExecuteInBatchesOptions
+  ): AsyncGenerator<T[], void, void>;
+  executeBatches(
+    query: SQLWrapper | string,
     options: ExecuteInBatchesOptions = {}
-  ): AsyncGenerator<T[], void, void> {
-    return this.session.executeBatches<T>(query, options);
+  ): AsyncGenerator<unknown[], void, void> {
+    return this.session.executeBatches(query, options);
   }
 
+  /**
+   * Stream batches of `{ columns, rows }` with positional, undecoded rows.
+   * Skips building one object per row, for exports and array processing.
+   */
   executeBatchesRaw(
-    query: SQL,
+    query: SQLWrapper | string,
     options: ExecuteInBatchesOptions = {}
   ): AsyncGenerator<ExecuteBatchesRawChunk, void, void> {
     return this.session.executeBatchesRaw(query, options);
   }
 
-  executeArrow(query: SQL): Promise<unknown> {
+  /**
+   * Read a whole result as columns, such as `{ a: [1, 2], b: ['x', 'y'] }`.
+   * Values are undecoded. Returns an Arrow table only when the client exposes
+   * an Arrow API, which `@duckdb/node-api` does not.
+   */
+  executeArrow(query: SQLWrapper | string): Promise<unknown> {
     return this.session.executeArrow(query);
   }
 

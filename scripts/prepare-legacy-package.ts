@@ -1,7 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 
 // Run only in a disposable release checkout after installing the locked deps.
-// Keep generated schemas and the shipped README usable with the legacy name.
+// Keep generated schemas, CLI help and both shipped guides on the same name.
 const currentName = '@duckdbfan/drizzle-duckdb';
 const legacyName = '@leonardovida-md/drizzle-neo-duckdb';
 const manifest = JSON.parse(await readFile('package.json', 'utf8'));
@@ -12,6 +12,8 @@ if (manifest.name !== currentName) {
 for (const path of [
   'package.json',
   'README.md',
+  'docs/llms.txt',
+  'src/bin/duckdb-introspect.ts',
   'src/introspect.ts',
   'test/helpers-import-path.test.ts',
   'test/introspect.typecheck.test.ts',

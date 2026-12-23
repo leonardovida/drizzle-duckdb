@@ -41,7 +41,7 @@ import { drizzle } from '@duckdbfan/drizzle-duckdb';
 const db = await drizzle({
   connection: {
     path: 'md:',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
   ducklake: {
     catalog: 'md:__ducklake_metadata_my_lake',
@@ -126,11 +126,13 @@ const merged = await db.execute(sql`
 // [{ schema_name: 'main', table_name: 'events', files_processed: 12, files_created: 1 }]
 ```
 
-Leave out `table` to compact every table in the catalog. DuckLake for DuckDB 1.4 compacts the same way but returns no rows. `minFileSize` must be a non-negative integer, `maxFileSize` and `maxCompactedFiles` must be positive integers, and `maxFileSize` must be larger than `minFileSize`. On MotherDuck DuckLake, `newerThan` and `olderThan` limit the merge to files written in a time window, for example to skip files that are still being written. The DuckLake extension that ships for DuckDB 1.5.6 rejects these two options.
+Leave out `table` to compact every table in the catalog. DuckLake for DuckDB 1.4 compacts the same way but returns no rows. `minFileSize` must be a non-negative integer, `maxFileSize` and `maxCompactedFiles` must be positive integers, and `maxFileSize` must be larger than `minFileSize`. `newerThan` and `olderThan` limit the merge to files written in a time window, for example to skip files that are still being written. MotherDuck DuckLake and the DuckLake extension for DuckDB 2.0.1 support them. The one that ships for DuckDB 1.5.6 rejects these two options.
 
 ## Limitations
 
 DuckLake only supports `NOT NULL` constraints. Primary keys, foreign keys, unique constraints, and indexes are not supported. Avoid relying on those features in migrations or schema design.
+
+DuckLake tables also reject `.returning()` on inserts, updates and deletes, and `onConflictDoUpdate()` needs a key they cannot have. Select the rows again after the write, and use `MERGE INTO` through `db.execute()` for upserts.
 
 ### Migrations
 

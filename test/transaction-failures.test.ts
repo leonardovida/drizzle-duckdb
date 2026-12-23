@@ -1,3 +1,4 @@
+import { version as duckDbVersion } from '@duckdb/node-api';
 import { sql } from 'drizzle-orm';
 import { TransactionRollbackError } from 'drizzle-orm/errors';
 import { integer, pgTable, text } from 'drizzle-orm/pg-core';
@@ -55,17 +56,45 @@ test('rejects when a caught statement failure aborted the transaction', async ()
   expect(await countPeople()).toBe(0);
 });
 
-test('commits when a caught failure left the transaction usable', async () => {
-  // DuckDB keeps the transaction open after catalog and parser errors.
-  await db.transaction(async (tx) => {
-    await tx.insert(people).values({ id: 1, name: 'Alice' });
-    await tx
-      .execute(sql`select * from tx_failure_missing_table`)
-      .catch(() => undefined);
-  });
+// DuckDB 1.x keeps the transaction open after catalog and parser errors.
+// DuckDB 2.0 aborts it on every failed statement.
+const duckDbMajor = Number(duckDbVersion().replace(/^v/, '').split('.')[0]);
 
-  expect(await countPeople()).toBe(1);
-});
+test.skipIf(duckDbMajor >= 2)(
+  'commits when a caught failure left the transaction usable',
+  async () => {
+    await db.transaction(async (tx) => {
+      await tx.insert(people).values({ id: 1, name: 'Alice' });
+      await tx
+        .execute(sql`select * from tx_failure_missing_table`)
+        .catch(() => undefined);
+    });
+
+    expect(await countPeople()).toBe(1);
+  }
+);
+
+test.skipIf(duckDbMajor < 2)(
+  'rejects when a caught catalog error aborted the transaction',
+  async () => {
+    const transaction = db.transaction(async (tx) => {
+      await tx.insert(people).values({ id: 1, name: 'Alice' });
+      await tx
+        .execute(sql`select * from tx_failure_missing_table`)
+        .catch(() => undefined);
+    });
+
+    await expect(transaction).rejects.toThrow(
+      /DuckDB aborted the transaction because a statement inside it failed/
+    );
+    await expect(transaction).rejects.toMatchObject({
+      cause: expect.objectContaining({
+        message: expect.stringMatching(/tx_failure_missing_table/),
+      }),
+    });
+    expect(await countPeople()).toBe(0);
+  }
+);
 
 test('surfaces commit failures instead of the follow-up rollback error', async () => {
   let releaseFirst!: () => void;

@@ -11,12 +11,13 @@
 
 const IDENTIFIER_CHAR = /[A-Za-z0-9_]/;
 // A tag is empty or an identifier, so $1 parameters never match.
-const DOLLAR_TAG = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/;
+const DOLLAR_TAG = /\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/y;
 
 /** The dollar-quote tag at `index`, such as `$$` or `$a1$`. */
 export function dollarTagAt(query: string, index: number): string | undefined {
   if (query[index] !== '$') return undefined;
-  return DOLLAR_TAG.exec(query.slice(index, index + 64))?.[0];
+  DOLLAR_TAG.lastIndex = index;
+  return DOLLAR_TAG.exec(query)?.[0];
 }
 
 /**
@@ -30,6 +31,45 @@ export function isEscapeStringAt(query: string, index: number): boolean {
     (prefix === 'E' || prefix === 'e') &&
     !IDENTIFIER_CHAR.test(query[index - 2] ?? '')
   );
+}
+
+/** DuckDB permits nested block comments and CR or LF line endings. */
+export function commentEnd(query: string, index: number): number {
+  if (query.startsWith('--', index)) {
+    for (let i = index + 2; i < query.length; i++) {
+      if (query[i] === '\r' || query[i] === '\n') return i + 1;
+    }
+    return query.length;
+  }
+  if (!query.startsWith('/*', index)) return index;
+  let depth = 1;
+  for (let i = index + 2; i < query.length; i++) {
+    if (query.startsWith('/*', i)) {
+      depth++;
+      i++;
+    } else if (query.startsWith('*/', i)) {
+      if (--depth === 0) return i + 2;
+      i++;
+    }
+  }
+  return -1;
+}
+
+function skipTrivia(query: string, index: number): number {
+  while (index < query.length) {
+    const char = query[index]!;
+    if (char === '-' || char === '/') {
+      const end = commentEnd(query, index);
+      if (end === index) break;
+      if (end < 0) return query.length;
+      index = end;
+    } else if ((char <= ' ' || char > '~') && /\s/.test(char)) {
+      index++;
+    } else {
+      break;
+    }
+  }
+  return index;
 }
 
 /** Index just past a string, quoted identifier or comment at `index`. */
@@ -52,13 +92,9 @@ export function skipQuotedOrComment(query: string, index: number): number {
     }
     return query.length;
   }
-  if (char === '-' && query[index + 1] === '-') {
-    const end = query.indexOf('\n', index + 2);
-    return end === -1 ? query.length : end + 1;
-  }
-  if (char === '/' && query[index + 1] === '*') {
-    const end = query.indexOf('*/', index + 2);
-    return end === -1 ? query.length : end + 2;
+  if (char === '-' || char === '/') {
+    const end = commentEnd(query, index);
+    return end < 0 ? query.length : end;
   }
   const tag = dollarTagAt(query, index);
   if (tag) {
@@ -121,14 +157,23 @@ function arrayBoundsSql(name: string, arr: string): string {
 export function rewriteArrayBoundsText(query: string): string {
   let output = '';
   let copied = 0;
+  let qualified = false;
 
   for (let i = 0; i < query.length;) {
+    if (query[i] === ' ') {
+      i += 1;
+      continue;
+    }
+    i = skipTrivia(query, i);
+    if (i === query.length) break;
     const skipped = skipQuotedOrComment(query, i);
     if (skipped !== i) {
+      qualified = false;
       i = skipped;
       continue;
     }
     if (!IDENTIFIER_CHAR.test(query[i]!)) {
+      qualified = query[i] === '.';
       i += 1;
       continue;
     }
@@ -136,14 +181,13 @@ export function rewriteArrayBoundsText(query: string): string {
     let end = i;
     while (end < query.length && IDENTIFIER_CHAR.test(query[end]!)) end += 1;
     const word = query.slice(i, end).toLowerCase();
-    const qualified = i > 0 && query[i - 1] === '.';
     if (qualified || (word !== 'array_lower' && word !== 'array_upper')) {
+      qualified = false;
       i = end;
       continue;
     }
 
-    let open = end;
-    while (open < query.length && /\s/.test(query[open]!)) open += 1;
+    const open = skipTrivia(query, end);
     if (query[open] !== '(') {
       i = end;
       continue;
@@ -152,13 +196,31 @@ export function rewriteArrayBoundsText(query: string): string {
     // Unbalanced parentheses run to the end of the statement, and so would
     // every later call. Stop here instead of rescanning the rest per call.
     if (!call) break;
-    if (call.args.length !== 2 || call.args[1]!.trim() !== '1') {
+    const dimension = call.args[1] ?? '';
+    const one = skipTrivia(dimension, 0);
+    if (
+      call.args.length !== 2 ||
+      dimension[one] !== '1' ||
+      skipTrivia(dimension, one + 1) !== dimension.length
+    ) {
       i = end;
       continue;
     }
 
-    const arr = rewriteArrayBoundsText(call.args[0]!.trim());
-    output += query.slice(copied, i) + arrayBoundsSql(word, arr);
+    // Keep the newline after a trailing -- comment, or it will swallow the
+    // generated closing parenthesis. Preserve comments around the dimension.
+    const input = call.args[0]!;
+    const arr = rewriteArrayBoundsText(
+      input.includes('--') ? input : input.trim()
+    );
+    const trivia =
+      query.slice(end, open) +
+      dimension.slice(0, one) +
+      dimension.slice(one + 1);
+    output +=
+      query.slice(copied, i) +
+      (trivia.trim() ? ` ${trivia} ` : '') +
+      arrayBoundsSql(word, arr);
     copied = call.end;
     i = call.end;
   }

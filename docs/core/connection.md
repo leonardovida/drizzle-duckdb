@@ -26,7 +26,7 @@ const db = await drizzle('./my-database.duckdb');
 const db = await drizzle({
   connection: {
     path: 'md:',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
 });
 
@@ -38,6 +38,8 @@ const db = await drizzle(':memory:', {
   },
 });
 ```
+
+An instance option that is `undefined`, such as a token from an unset environment variable, throws an error that names the option.
 
 This creates a connection pool, which matters for MotherDuck throughput (see [Connection Pooling](#connection-pooling)).
 
@@ -73,7 +75,7 @@ Connect to [MotherDuck](https://motherduck.com/) for cloud-hosted DuckDB:
 const db = await drizzle({
   connection: {
     path: 'md:',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
 });
 
@@ -81,7 +83,7 @@ const db = await drizzle({
 const db = await drizzle({
   connection: {
     path: 'md:my_database',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
 });
 ```
@@ -110,7 +112,7 @@ For MotherDuck, use the DuckLake metadata catalog created by `CREATE DATABASE ..
 const db = await drizzle({
   connection: {
     path: 'md:',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
   ducklake: {
     catalog: 'md:__ducklake_metadata_my_lake',
@@ -337,7 +339,7 @@ try {
 }
 ```
 
-`close()` interrupts queries that are still running, so they reject instead of staying pending. See [close()]({{ '/api/database' | relative_url }}#close).
+`close()` interrupts queries that are still running, so they reject instead of staying pending. Repeated calls on the same database or DuckDB pool wait for the same shutdown. They also report the same error if shutdown fails. See [close()]({{ '/api/database' | relative_url }}#close).
 
 For manual connections, close them explicitly:
 
@@ -364,10 +366,11 @@ try {
 
   // Use database...
 } catch (error) {
-  if (error.message.includes('Permission denied')) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (message.includes('Permission denied')) {
     console.error('Cannot write to database file');
-  } else if (error.message.includes('Could not open')) {
-    console.error('Database file not found or corrupted');
+  } else if (message.includes('Could not set lock on file')) {
+    console.error('Another process has the database file open');
   } else {
     throw error;
   }
