@@ -40,7 +40,7 @@ bun example/motherduck-read-scaling.ts
 const instance = await DuckDBInstance.fromCache(
   `md:${database}?attach_mode=single&session_name=dashboard-replica-${slot}`,
   {
-    motherduck_token: process.env.MOTHERDUCK_READ_SCALING_TOKEN,
+    motherduck_token: process.env.MOTHERDUCK_READ_SCALING_TOKEN!,
     motherduck_dbinstance_inactivity_ttl: '5m',
   }
 );

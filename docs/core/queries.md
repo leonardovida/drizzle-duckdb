@@ -222,7 +222,7 @@ const regionalSales = db.$with('regional_sales').as(
   db
     .select({
       region: orders.region,
-      totalSales: sum(orders.total).as('total_sales'),
+      totalSales: sumN(orders.total).as('total_sales'),
     })
     .from(orders)
     .groupBy(orders.region)

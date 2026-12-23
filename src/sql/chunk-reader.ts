@@ -3,6 +3,9 @@ import {
   type DuckDBArrayType,
   type DuckDBDecimalType,
   type DuckDBListType,
+  type DuckDBListValue,
+  type DuckDBStructType,
+  type DuckDBStructValue,
   type DuckDBType,
   type DuckDBValue,
   type DuckDBValueConverter,
@@ -74,6 +77,81 @@ export function decimalText(value: bigint | number, scale: number): string {
 
 type ChunkVector = ReturnType<NonNullable<DataChunkLike['getColumnVector']>>;
 
+/**
+ * A converter for column values. `nestedConverter` returns the converter for
+ * the values inside a list or struct column, when that is a different one.
+ */
+export type ColumnValueConverter = DuckDBValueConverter<JS> & {
+  nestedConverter?: (columnType: DuckDBType) => DuckDBValueConverter<JS>;
+};
+
+type ValueReader = (value: DuckDBValue) => unknown;
+
+/**
+ * Reads the lists and structs that relational queries return. The converter
+ * looks up the type of each struct field by name for every value. This
+ * resolves the readers of a type once per chunk. Returns undefined for types
+ * it leaves to the converter.
+ */
+function nestedReader(
+  type: DuckDBType,
+  converter: DuckDBValueConverter<JS>
+): ValueReader | undefined {
+  if (type.typeId === DuckDBTypeId.LIST || type.typeId === DuckDBTypeId.ARRAY) {
+    const { valueType } = type as DuckDBListType | DuckDBArrayType;
+    // The vector built this array for this row, so it can be returned.
+    if (primitiveTypes.has(valueType.typeId)) {
+      return (value) => (value as DuckDBListValue | null)?.items ?? null;
+    }
+    const readItem = valueReader(valueType, converter);
+    return (value) =>
+      value === null ? null : (value as DuckDBListValue).items.map(readItem);
+  }
+  // Tuples are structs without field names in node-api 2.0.
+  if (
+    type.typeId === DuckDBTypeId.STRUCT &&
+    !(type as { isTuple?: boolean }).isTuple
+  ) {
+    const { entryNames, entryTypes } = type as DuckDBStructType;
+    const readers = entryTypes.map((entryType) =>
+      primitiveTypes.has(entryType.typeId)
+        ? undefined
+        : valueReader(entryType, converter)
+    );
+    const hasProto = entryNames.includes('__proto__');
+    return (value) => {
+      if (value === null) return null;
+      const { entries } = value as DuckDBStructValue;
+      const result: Record<string, unknown> = {};
+      for (let index = 0; index < entryNames.length; index += 1) {
+        const name = entryNames[index]!;
+        const read = readers[index];
+        const item = entries[name];
+        if (!hasProto) {
+          result[name] = read ? read(item!) : item;
+        } else if (item !== undefined && item !== Object.prototype) {
+          // node-api assigns a `__proto__` field to the prototype of
+          // `entries`, which only keeps objects. Other values are left out.
+          assignOwnProperty(result, name, read ? read(item) : item);
+        }
+      }
+      return result;
+    };
+  }
+  return undefined;
+}
+
+function valueReader(
+  type: DuckDBType,
+  converter: DuckDBValueConverter<JS>
+): ValueReader {
+  if (primitiveTypes.has(type.typeId)) return (value) => value;
+  return (
+    nestedReader(type, converter) ??
+    ((value) => converter(value, type, converter))
+  );
+}
+
 /** Primitive columns can call getItem directly. */
 function columnReader(
   vector: ChunkVector,
@@ -89,16 +167,11 @@ function columnReader(
       return value === null ? null : decimalText(value, scale);
     };
   }
-  if (
-    (type.typeId === DuckDBTypeId.LIST || type.typeId === DuckDBTypeId.ARRAY) &&
-    primitiveTypes.has(
-      (type as DuckDBListType | DuckDBArrayType).valueType.typeId
-    )
-  ) {
-    // The vector built this array for this row, and its items need no work.
-    return (row: number) =>
-      (vector.getItem(row) as { items: unknown[] } | null)?.items ?? null;
-  }
+  const nested = nestedReader(
+    type,
+    (converter as ColumnValueConverter).nestedConverter?.(type) ?? converter
+  );
+  if (nested) return (row: number) => nested(vector.getItem(row));
   return (row: number) => converter(vector.getItem(row), type, converter);
 }
 
