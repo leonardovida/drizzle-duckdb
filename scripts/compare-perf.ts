@@ -105,6 +105,41 @@ function normalizeVitestFiles(files: unknown[]): NormalizedBenchRow[] {
   return rows;
 }
 
+/**
+ * Read the report of the Vitest 5 JSON reporter. The throughput is 1000 over
+ * the mean latency in milliseconds, which is the `hz` that Vitest 4 reported.
+ * tinybench's `throughput.mean` averages per-sample rates instead and runs
+ * higher, so it would not compare with the recorded history.
+ */
+function normalizeVitestReport(testResults: unknown[]): NormalizedBenchRow[] {
+  const rows: NormalizedBenchRow[] = [];
+  const list = (owner: unknown, key: string): unknown[] => {
+    const value = isRecord(owner) ? owner[key] : undefined;
+    if (value !== undefined && !Array.isArray(value))
+      throw new Error('Invalid Vitest benchmark report');
+    return value ?? [];
+  };
+  for (const file of testResults) {
+    for (const test of list(file, 'assertionResults')) {
+      for (const benchmark of list(test, 'benchmarks')) {
+        for (const task of list(benchmark, 'tasks')) {
+          // Tasks from the store were measured by an earlier run.
+          if (!isRecord(task) || task.fromStore) continue;
+          const latency = isRecord(task.latency) ? task.latency : {};
+          rows.push(
+            normalizeHzResult({
+              name: task.name,
+              hz: 1000 / Number(latency.mean),
+              rme: latency.rme,
+            })
+          );
+        }
+      }
+    }
+  }
+  return rows;
+}
+
 export function normalizePerfFile(input: unknown): NormalizedBenchRow[] {
   let rows: NormalizedBenchRow[];
   if (Array.isArray(input)) {
@@ -113,6 +148,8 @@ export function normalizePerfFile(input: unknown): NormalizedBenchRow[] {
     rows = input.results.map(normalizeHzResult);
   } else if (isRecord(input) && Array.isArray(input.files)) {
     rows = normalizeVitestFiles(input.files);
+  } else if (isRecord(input) && Array.isArray(input.testResults)) {
+    rows = normalizeVitestReport(input.testResults);
   } else {
     throw new Error(
       'Unsupported benchmark file format. Expected action-bench rows, Vitest benchmark JSON or a legacy { results: [...] } payload.'

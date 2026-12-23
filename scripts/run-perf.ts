@@ -72,8 +72,9 @@ export function buildVitestArgs(
     '--pool=threads',
     '--maxWorkers=1',
     '--no-file-parallelism',
-    '--outputJson',
-    outputJson,
+    '--reporter=default',
+    '--reporter=json',
+    `--outputFile.json=${outputJson}`,
     '--run',
   ];
 

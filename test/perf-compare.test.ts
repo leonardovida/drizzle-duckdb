@@ -237,6 +237,69 @@ describe('run-perf', () => {
     ]);
   });
 
+  test('writes the JSON reporter output to the given file', () => {
+    const args = buildVitestArgs('/tmp/bench.json', []);
+
+    expect(args).toContain('--reporter=json');
+    expect(args).toContain('--outputFile.json=/tmp/bench.json');
+    expect(args).not.toContain('--outputJson');
+  });
+
+  test('reads ops/sec as 1000 over the mean latency in ms', () => {
+    const task = (name: string, mean: number, rme: number) => ({
+      name,
+      latency: { mean, rme },
+      // Mean of per-sample rates, which is not the recorded value.
+      throughput: { mean: 2000 / mean, rme: 1 },
+      period: mean,
+      totalTime: mean * 10,
+      rank: 1,
+    });
+    const report = {
+      testResults: [
+        {
+          assertionResults: [
+            {
+              title: 'scan',
+              benchmarks: [
+                { name: 'scans > scan', tasks: [task('scan', 4, 2)] },
+              ],
+            },
+            {
+              title: 'lookup',
+              benchmarks: [
+                {
+                  name: 'scans > lookup',
+                  tasks: [
+                    task('lookup', 0.5, 1.5),
+                    { ...task('stored', 1, 0), fromStore: true },
+                  ],
+                },
+              ],
+            },
+            { title: 'plain test', benchmarks: [] },
+          ],
+        },
+      ],
+    };
+
+    expect(normalizePerfFile(report)).toEqual([
+      { name: 'scan', opsPerSecond: 250, relativeMargin: 2 },
+      { name: 'lookup', opsPerSecond: 2000, relativeMargin: 1.5 },
+    ]);
+    expect(() => normalizePerfFile({ testResults: [] })).toThrow(
+      /no measurements/
+    );
+    const broken = { ...task('broken', 1, 1), latency: undefined };
+    expect(() =>
+      normalizePerfFile({
+        testResults: [
+          { assertionResults: [{ benchmarks: [{ tasks: [broken] }] }] },
+        ],
+      })
+    ).toThrow(/Invalid measurement/);
+  });
+
   test('parses benchmark output and filters separately', () => {
     expect(
       parseRunArgs([
