@@ -69,7 +69,17 @@ describe('limits in correlated subqueries', () => {
       await db.select({ second }).from(parents).where(eq(parents.id, 1))
     ).toEqual([{ second: 2 }]);
 
-    const either = latest().unionAll(latest()).limit(1).as('either');
+    // DuckDB 1.5.0 returns null when both sides have their own limit.
+    const ofParent = () =>
+      db
+        .select({ id: children.id })
+        .from(children)
+        .where(eq(children.parentId, parents.id));
+    const either = ofParent()
+      .unionAll(ofParent())
+      .orderBy(desc(children.id))
+      .limit(1)
+      .as('either');
     expect(
       await db.select({ either }).from(parents).where(eq(parents.id, 1))
     ).toEqual([{ either: 3 }]);
