@@ -172,10 +172,7 @@ Percentiles, window functions and `anyValue` are in [OLAP Helpers](https://leona
 ### Load many rows
 
 ```typescript
-await db.appendRows(events, rows);
-
-// All or nothing
-await db.transaction((tx) => tx.appendRows(events, rows));
+await db.appendRows(events, rows); // all rows, or none if one fails
 ```
 
 `appendRows()` uses DuckDB's appender and is much faster than `insert()` for large arrays. Use `insert()` when you need `returning()`, `onConflictDoUpdate()` or struct columns. See [Bulk Loading](https://leonardovida.github.io/drizzle-duckdb/reference/performance#bulk-loading).

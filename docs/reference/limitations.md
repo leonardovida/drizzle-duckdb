@@ -80,7 +80,7 @@ If a result column has a type the installed `@duckdb/node-api` cannot convert, t
 
 A `numeric()` column returns the exact DECIMAL value as a string, as node-postgres does for NUMERIC. `numeric('amount', { precision: 38, scale: 10 })` keeps all 38 digits.
 
-By default, other DECIMAL results use JavaScript numbers, which lose precision beyond about 15 significant digits. Set `decimalMode: 'string'` when creating the driver to preserve DECIMAL values in raw queries, nested lists, structs and maps, streaming and columnar reads. Relational queries build nested rows as DuckDB structs and lists, so numeric columns stay exact in nested relations and DECIMAL extras follow `decimalMode` there as well. SQL expressions returning DECIMAL use strings too, so their TypeScript annotations should reflect that policy. Explicit `mapWith(Number)`, numeric-mode columns and Number-based aggregate helpers still convert to a number. Numbers embedded in JSON require explicit casts, since JSON serialization cannot recover precision. Third-party Arrow providers control their own output conversion.
+By default, other DECIMAL results use JavaScript numbers, which lose precision beyond about 15 significant digits. Set `decimalMode: 'string'` when creating the driver to preserve DECIMAL values in raw queries, nested lists, structs and maps, streaming and columnar reads. Relational queries build nested rows as DuckDB structs and lists, so numeric columns stay exact in nested relations and DECIMAL extras follow `decimalMode` there as well. SQL expressions returning DECIMAL use strings too, so their TypeScript annotations should reflect that policy. Drizzle's `sum()` and `avg()` return strings and keep every digit DuckDB computes in either mode. Explicit `mapWith(Number)`, numeric-mode columns and Number-based aggregate helpers still convert to a number. Numbers embedded in JSON require explicit casts, since JSON serialization cannot recover precision. Third-party Arrow providers control their own output conversion.
 
 For a single expression, cast to `VARCHAR` in SQL:
 
@@ -273,6 +273,23 @@ Postgres lets you use a `generate_series` alias as a column. DuckDB treats the a
 ```
 
 A bare select item keeps its output name, so the result key is still `gs`.
+
+### Limits in Subqueries
+
+DuckDB rejects a bound `LIMIT` or `OFFSET` in a correlated subquery. The driver writes the count as a number in any select that is part of another query, such as `exists()`, a scalar field or a lateral join. The outermost query keeps its `$n` parameters. A `sql.placeholder()` count must be a non-negative integer.
+
+### Returning From UPDATE ... FROM
+
+DuckDB can only return columns of the updated table. Drizzle's `.returning()` without fields also lists the tables in `.from()`, which fails with `Referenced table "..." not found`. Name the fields instead:
+
+```typescript
+await db
+  .update(users)
+  .set({ city: cities.name })
+  .from(cities)
+  .where(eq(users.cityId, cities.id))
+  .returning({ id: users.id, city: users.city });
+```
 
 ### WITH Inside Set Operations
 

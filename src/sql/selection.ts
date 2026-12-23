@@ -1,7 +1,9 @@
 import {
   Column,
   SQL,
+  Subquery,
   getColumnTable,
+  getOriginalColumnFromAlias,
   getTableName,
   is,
   sql,
@@ -28,7 +30,16 @@ function mapEntries(
     if (typeof value === 'function') continue;
     const qualified = prefix ? `${prefix}.${key}` : key;
     let field: unknown = value;
-    if (is(value, Column)) {
+    if (is(value, Subquery)) {
+      // A scalar subquery renders with its own alias. Its fields refer back
+      // to the subquery, so walking them would never end.
+      field = value;
+    } else if (is(value, Column) && value.isAlias) {
+      // column.as('x') renders as its alias, which only exists once the
+      // original column is selected under that name.
+      const original = getOriginalColumnFromAlias(value);
+      field = sql`${original}`.mapWith(original).as(value.name);
+    } else if (is(value, Column)) {
       const alias = fullJoin
         ? `${getTableName(getColumnTable(value))}.${value.name}`
         : qualified;
@@ -113,13 +124,14 @@ export function exposeSubqueryFields<T extends Record<string, unknown>>(
 ): T {
   return Object.fromEntries(
     Object.entries(fields).map(([key, value]) => {
-      if (is(value, SQL.Aliased)) {
+      if (is(value, SQL.Aliased) || is(value, Subquery)) {
+        const name = is(value, Subquery) ? value._.alias : value.fieldAlias;
         const decoder = resolveFieldDecoder(value);
         return [
           key,
           is(decoder, Column)
-            ? renamedColumn(decoder, value.fieldAlias)
-            : sqlFieldColumn(value.fieldAlias, decoder),
+            ? renamedColumn(decoder, name)
+            : sqlFieldColumn(name, decoder),
         ];
       }
       if (isPlainObject(value)) {

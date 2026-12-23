@@ -33,6 +33,8 @@ import { Column } from 'drizzle-orm/column';
 import type { Assume } from 'drizzle-orm/utils';
 import { skipQuotedOrComment } from './sql/array-bounds-text.ts';
 import { resolveFieldDecoder } from './sql/result-mapper.ts';
+import { arraySuffix } from './array-types.ts';
+import { appendValueOf } from './value-wrappers-core.ts';
 import { TransactionRollbackError } from 'drizzle-orm/errors';
 import type { ParamKinds } from './codecs.ts';
 import type { DuckDBDialect } from './dialect.ts';
@@ -281,31 +283,59 @@ function isNumericColumn(decoder: unknown): boolean {
 
 /**
  * DECIMAL columns are read as exact strings so numeric() columns keep every
- * digit, as node-postgres does for NUMERIC. Any other field, such as
- * sql`sum(${t.price})`, keeps the JS number it had before.
+ * digit, as node-postgres does for NUMERIC. Fields that decode to a string,
+ * such as Drizzle's sum() and avg(), keep them too, without trailing zeros.
+ * Any other field, such as sql`sum(${t.price})`, gets a JS number.
  */
 function restoreNonNumericDecimals(
   rows: unknown[][],
   fields: readonly unknown[],
   decimalColumns: readonly number[]
 ): void {
-  const toNumber = decimalColumns.filter(
-    (index) =>
-      !isNumericColumn(
-        fields[index] !== undefined && resolveFieldDecoder(fields[index])
-      )
-  );
-  if (toNumber.length === 0) {
+  const steps: Array<[index: number, convert: (text: string) => unknown]> = [];
+  for (const index of decimalColumns) {
+    const decoder =
+      fields[index] === undefined
+        ? undefined
+        : resolveFieldDecoder(fields[index]);
+    if (isNumericColumn(decoder)) continue;
+    steps.push([
+      index,
+      decoder?.mapFromDriverValue === String ? trimDecimal : Number,
+    ]);
+  }
+  if (steps.length === 0) {
     return;
   }
   for (const row of rows) {
-    for (const index of toNumber) {
-      const value = row[index];
-      if (typeof value === 'string') {
-        row[index] = Number(value);
-      }
+    for (const [index, convert] of steps) {
+      row[index] = mapDecimalText(row[index], convert);
     }
   }
+}
+
+function mapDecimalText(
+  value: unknown,
+  convert: (text: string) => unknown
+): unknown {
+  if (typeof value === 'string') return convert(value);
+  return Array.isArray(value)
+    ? value.map((item) => mapDecimalText(item, convert))
+    : value;
+}
+
+function trimDecimal(text: string): string {
+  return text.includes('.') ? text.replace(/\.?0+$/, '') : text;
+}
+
+/** numeric().array() columns need exact text for the items of their lists. */
+function exactDecimalsFor(fields: readonly unknown[]): true | 'lists' {
+  return fields.some((field) => {
+    const decoder = field !== undefined && resolveFieldDecoder(field);
+    return isNumericColumn(decoder) && arraySuffix(decoder as Column) !== '';
+  })
+    ? 'lists'
+    : true;
 }
 
 interface QueryParamPreparationOptions {
@@ -549,7 +579,7 @@ export class DuckDBPreparedQuery<
       queryString,
       params,
       {
-        exactDecimals: fields !== undefined,
+        exactDecimals: fields && exactDecimalsFor(fields),
         decimalMode,
         dateParams,
       }
@@ -836,12 +866,12 @@ export class DuckDBSession<
   ): AsyncGenerator<unknown[], void, void> {
     const decimalMode = options.decimalMode ?? this.options.decimalMode;
     // numeric() columns decode from exact text, as in an awaited select.
+    const fields = mapperFieldsOf(mapRows) ?? [];
     const streamOptions: StreamBatchesOptions = {
       ...options,
-      exactDecimals: true,
+      exactDecimals: exactDecimalsFor(fields),
     };
     const batches = this.executeBatchesRaw(query, streamOptions);
-    const fields = mapperFieldsOf(mapRows) ?? [];
     return (async function* () {
       for await (const batch of batches) {
         const { rows, exactDecimalColumns } = batch as ExecuteArraysResult;
@@ -968,7 +998,8 @@ export class DuckDBSession<
 
   /**
    * Append rows with DuckDB's appender, which is much faster than a
-   * multi-row INSERT. Returns the number of rows appended.
+   * multi-row INSERT. Returns the number of rows appended. Either every row is
+   * appended or none is.
    */
   async appendRows(
     table: PgTable,
@@ -988,6 +1019,12 @@ export class DuckDBSession<
     const byName = new Map<string, { column: PgColumn; key: string }>();
     for (const [key, column] of Object.entries(getTableColumns(table))) {
       byName.set(column.name, { column, key });
+    }
+
+    // The appender commits each full buffer by itself, so a later failure
+    // would leave the first rows in the table.
+    if (rows.length > APPENDER_BUFFER_ROWS && !(await this.inTransaction())) {
+      return this.transaction((tx) => tx.appendRows(table, rows as never));
     }
 
     return runStatement(
@@ -1038,6 +1075,8 @@ export class DuckDBSession<
               }
               const driverValue = column.mapToDriverValue(value);
               if (typeof driverValue === 'object' && is(driverValue, SQL)) {
+                const appendValue = appendValueOf(driverValue);
+                if (appendValue !== undefined) return appendValue;
                 throw new Error(
                   `appendRows(): column "${column.name}" encodes this value as a SQL literal (a struct, union, variant, or a list of objects or blobs), which the appender cannot take. Use db.insert() for such rows.`
                 );
@@ -1047,6 +1086,21 @@ export class DuckDBSession<
           }
         )
     );
+  }
+
+  /**
+   * Whether statements on this session run in a transaction, including one
+   * the caller opened with a raw BEGIN. DuckDB numbers transactions, so two
+   * statements share a number only inside one. A second BEGIN would fail, and
+   * from DuckDB 2.0 a failed statement aborts the open transaction.
+   */
+  private async inTransaction(): Promise<boolean> {
+    if (this.currentScope()) return true;
+    if (isPool(this.client) || !isNodeApiConnection(this.client)) return false;
+    const current = () =>
+      executeOnClient(this.client, 'select txid_current() as id', []);
+    const [[first], [second]] = [await current(), await current()];
+    return first?.id === second?.id;
   }
 
   markRollbackOnly(cause?: unknown): void {
@@ -1257,6 +1311,9 @@ export class DuckDBTransaction<
     }
   }
 }
+
+/** Rows DuckDB's appender buffers before it writes them to the table. */
+const APPENDER_BUFFER_ROWS = 204_800;
 
 export type GenericRowData<T extends RowData = RowData> = T;
 

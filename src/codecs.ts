@@ -9,6 +9,7 @@ import {
 import { PgJson, PgJsonb } from 'drizzle-orm/pg-core';
 import { resolvePgTypeAlias } from 'drizzle-orm/pg-core/codecs';
 import { sql, type SQLChunk } from 'drizzle-orm/sql/sql';
+import { arraySuffix, pgArrayItemType } from './array-types.ts';
 
 export const PG_JSON_UNSUPPORTED_MESSAGE =
   "Pg JSON/JSONB columns are not supported in DuckDB. Replace them with duckDbJson() to use DuckDB's native JSON type.";
@@ -144,16 +145,26 @@ function recordParam(escaped: string, column: Column): void {
   (paramKindRecording[key] ??= new Set()).add(index);
 }
 
-function isNumericColumn(column: Column): boolean {
-  return column.columnType.startsWith('PgNumeric');
+/**
+ * Relations carry their rows in structs, whose fields lose the precision a
+ * top-level column keeps. These types are read as text there, like the text
+ * they have in a flat select.
+ */
+function readsAsTextInRelation(column: Column): boolean {
+  return (
+    column.columnType.startsWith('PgNumeric') ||
+    /^(?:TIMESTAMP_NS|TIMESTAMPTZ_NS|TIMESTAMP_TZ_NS|TIME_NS|TIMETZ)$/i.test(
+      column.getSQLType().trim()
+    )
+  );
 }
 
 /**
  * Codecs for the DuckDB dialect. Every column gets a `castParam` codec, even
  * a custom column without a codec name, so that the session learns which
  * params are bound to a column and which of those to an array column. Pg
- * JSON and JSONB params throw, since DuckDB has its own JSON type.
- * `numeric()` values of relations are read as text, so they keep every digit.
+ * JSON and JSONB params throw, since DuckDB has its own JSON type. Params of
+ * array columns whose items are encoded as text are cast to the item type.
  */
 export class DuckDBCodecsCollection extends CodecsCollection {
   static override readonly [entityKind]: string = 'DuckDBCodecsCollection';
@@ -182,20 +193,21 @@ export class DuckDBCodecsCollection extends CodecsCollection {
 
   private extend(column: Column, base: ResolvedCodecs): ResolvedCodecs {
     const isPgJson = is(column, PgJson) || is(column, PgJsonb);
-    const dimensions =
-      (column as Column & { dimensions?: number }).dimensions ?? 0;
+    const suffix = arraySuffix(column);
+    const itemType = suffix && pgArrayItemType(column);
+    const cast = itemType ? `::${itemType}${suffix}` : '';
     const castParam = (escaped: string): string => {
       if (isPgJson) {
         throw new Error(PG_JSON_UNSUPPORTED_MESSAGE);
       }
       recordParam(escaped, column);
-      return escaped;
+      return escaped + cast;
     };
     const castInJson =
       base.castInJson ??
-      (is(column, Column) && isNumericColumn(column)
+      (is(column, Column) && readsAsTextInRelation(column)
         ? (name: SQLChunk) =>
-            sql`cast(${name} as ${sql.raw(`VARCHAR${'[]'.repeat(dimensions)}`)})`
+            sql`cast(${name} as ${sql.raw(`VARCHAR${suffix}`)})`
         : undefined);
     return { ...base, castParam, castInJson };
   }
