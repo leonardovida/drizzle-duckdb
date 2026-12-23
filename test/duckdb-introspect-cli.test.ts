@@ -273,6 +273,23 @@ describe('duckdb-introspect binary targets', () => {
     };
   }
 
+  test('reads a write-protected database while another process reads it', async () => {
+    const file = path.join(cwd, 'app.duckdb');
+    fs.chmodSync(file, 0o444);
+    const reader = await DuckDBInstance.create(file, {
+      access_mode: 'READ_ONLY',
+    });
+    try {
+      const result = run();
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(result.schemaTs).toContain('pgSchema("main")');
+    } finally {
+      await closeDuckDbInstance(reader);
+      fs.chmodSync(file, 0o644);
+    }
+  }, 30_000);
+
   test('fails without writing when the database does not exist', () => {
     const result = run('--database', 'app_typo');
     expect(result.status).toBe(1);

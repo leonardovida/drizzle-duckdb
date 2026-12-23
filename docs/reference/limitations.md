@@ -180,6 +180,8 @@ DuckDB executes a single query at a time per connection. Without pooling, concur
 
 DuckLake supports `NOT NULL` constraints only. Primary keys, foreign keys, unique constraints, check constraints, and indexes are not supported. Avoid relying on those features when using DuckLake catalogs.
 
+DuckLake tables also reject `.returning()` on inserts, updates and deletes, and `onConflictDoUpdate()` needs a key they cannot have. Select the rows again after the write, and use `MERGE INTO` through `db.execute()` for upserts.
+
 ## Date/Time Handling
 
 ### DuckDB Timestamp Semantics

@@ -277,6 +277,8 @@ const config = pgTable('config', {
 
 `valueType` and `keyType` accept any DuckDB type string. Common names autocomplete.
 
+Values can be an object, a JavaScript `Map` or an array of `{ key, value }` entries, which is what a read returns by default.
+
 Empty maps, and maps whose values include structs or `Buffer` values, are sent as `map(...)` SQL literals typed from `valueType`. Other maps bind as native parameters.
 
 **Usage:**

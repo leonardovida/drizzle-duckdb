@@ -1,6 +1,8 @@
 import {
   DuckDBTypeId,
+  type DuckDBArrayType,
   type DuckDBDecimalType,
+  type DuckDBListType,
   type DuckDBType,
   type DuckDBValue,
   type DuckDBValueConverter,
@@ -86,6 +88,16 @@ function columnReader(
       const value = vector.getScaledValue!(row);
       return value === null ? null : decimalText(value, scale);
     };
+  }
+  if (
+    (type.typeId === DuckDBTypeId.LIST || type.typeId === DuckDBTypeId.ARRAY) &&
+    primitiveTypes.has(
+      (type as DuckDBListType | DuckDBArrayType).valueType.typeId
+    )
+  ) {
+    // The vector built this array for this row, and its items need no work.
+    return (row: number) =>
+      (vector.getItem(row) as { items: unknown[] } | null)?.items ?? null;
   }
   return (row: number) => converter(vector.getItem(row), type, converter);
 }

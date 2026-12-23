@@ -132,6 +132,8 @@ Leave out `table` to compact every table in the catalog. DuckLake for DuckDB 1.4
 
 DuckLake only supports `NOT NULL` constraints. Primary keys, foreign keys, unique constraints, and indexes are not supported. Avoid relying on those features in migrations or schema design.
 
+DuckLake tables also reject `.returning()` on inserts, updates and deletes, and `onConflictDoUpdate()` needs a key they cannot have. Select the rows again after the write, and use `MERGE INTO` through `db.execute()` for upserts.
+
 ### Migrations
 
 `migrate()` works with DuckLake as the default catalog. The driver creates its tracking table without a sequence, primary key or unique index, which DuckLake does not support. The migrations themselves must avoid primary keys, unique constraints, foreign keys and `serial` columns for the same reason.

@@ -130,7 +130,7 @@ Import from '@duckdbfan/drizzle-duckdb' (browser-safe copies in '@duckdbfan/driz
 - duckDbStruct: named field structures (STRUCT). Fields missing from a value are stored as NULL.
 - duckDbUnion: tagged values (UNION). Values are `{ tag, value }` objects for both reads and writes.
 - duckDbVariant<T>(name) stores mixed values with native types. Use db.insert() and a client supporting VARIANT reads. DuckDB 2.0 also supports duckDbTimestamp(name, { duckDbType: 'TIMESTAMPTZ_NS', mode: 'string' }) for exact UTC instants.
-- duckDbMap: key-value pairs (MAP). Default reads return `[{ key, value }]` entries at runtime even though the TypeScript type is a Record. Pass `{ mode: 'object' }` to decode directly into a plain object, or use `Object.fromEntries`.
+- duckDbMap: key-value pairs (MAP). Default reads return `[{ key, value }]` entries at runtime even though the TypeScript type is a Record. Pass `{ mode: 'object' }` to decode directly into a plain object. Writes accept an object, a JS Map or such entries.
 - duckDbJson: JSON data (use instead of pg json/jsonb). A JS string is sent as raw JSON text, so pass `JSON.stringify('hello')` to store a JSON string.
 - duckDbTimestamp: timestamps. Binds natively on Node.js. Uses SQL literals on Bun, when DRIZZLE_DUCKDB_FORCE_LITERAL_TIMESTAMPS is set, or with `bindMode: 'literal'`. Both paths store the same value: strings without an offset are UTC, and a naive TIMESTAMP string with an offset is converted to UTC. `mode: 'string'` returns DuckDB text, '2024-01-15 10:30:00' for TIMESTAMP (no offset) and '2024-01-15 10:30:00+00' for TIMESTAMPTZ (UTC).
 - duckDbInterval: reads return DuckDB interval text such as '02:30:00', not an object.
