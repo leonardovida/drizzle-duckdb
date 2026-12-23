@@ -3,6 +3,7 @@ import {
   DuckDBDataChunk,
   DuckDBDecimalValue,
   DuckDBMaterializedResult,
+  DuckDBTimeValue,
   DuckDBTypeId,
   DuckDBVector,
   JSDuckDBValueConverter,
@@ -363,6 +364,9 @@ function toNodeApiValue(value: unknown, typeHint?: DuckDBType): DuckDBValue {
   // Fast path 2: primitives (most common)
   const t = typeof value;
   if (typeof value === 'bigint') {
+    // Items of a TIME list or map read as microseconds.
+    if (typeHint?.typeId === DuckDBTypeId.TIME)
+      return new DuckDBTimeValue(value);
     assertHugeIntRange(value);
     return value;
   }

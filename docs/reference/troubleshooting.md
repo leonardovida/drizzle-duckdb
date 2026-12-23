@@ -405,6 +405,14 @@ await db.execute(sql`CREATE SCHEMA IF NOT EXISTS drizzle`);
 await migrate(db, './drizzle');
 ```
 
+### "Migration ... failed at statement ..."
+
+**Symptom**: `migrate()` throws `Migration "20240101000000_init" failed at statement 2 of 3: ...`.
+
+**Cause**: DuckDB rejected that statement of the migration file. Statements are separated by `--> statement-breakpoint`. The whole run is rolled back, so no migration from it is applied. The DuckDB error is also in `error.cause`.
+
+**Solution**: Fix the statement and run `migrate()` again. Files that drizzle-kit wrote for Postgres can use features DuckDB lacks, such as `serial`, `jsonb` and `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`.
+
 ### "Catalog write-write conflict" During Migrations
 
 **Symptom**: `migrate()` fails with a `TransactionContext Error` such as `Catalog write-write conflict`.

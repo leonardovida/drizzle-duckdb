@@ -662,12 +662,10 @@ const rows = await query.run();
 | `groupBy({ region: orders.region })` | `region`        | Inferred |
 | `groupBy([orders.region])`           | `orders.region` | `any`    |
 
-To group by an expression that contains a parameter, alias it. DuckDB treats two parameters as different expressions, so the alias keeps the selected and the grouped expression the same:
+Group keys can be expressions, with or without parameters. The query groups by their position in the select list, so an alias can also be the name of a column:
 
 ```typescript
-const month = sql<Date>`date_trunc(${'month'}, ${orders.createdAt})`.as(
-  'month'
-);
+const month = sql<Date>`date_trunc(${'month'}, ${orders.createdAt})`;
 await olap(db)
   .from(orders)
   .groupBy({ month })

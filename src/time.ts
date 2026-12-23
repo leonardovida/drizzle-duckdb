@@ -30,6 +30,10 @@ export function dateToMicros(date: Date): bigint {
   );
 }
 
+function twoDigits(value: number): string {
+  return value < 10 ? `0${value}` : String(value);
+}
+
 function pad(value: bigint, length: number): string {
   return value.toString().padStart(length, '0');
 }
@@ -46,14 +50,16 @@ export function timeFromMicros(value: bigint): string {
     return date.toISOString().split('T')[1]!.replace('Z', '');
   }
 
-  const hours = value / 3_600_000_000n;
-  const minutes = (value / 60_000_000n) % 60n;
-  const seconds = (value / 1_000_000n) % 60n;
-  const micros = value % 1_000_000n;
-  const fraction =
-    micros % 1000n === 0n ? pad(micros / 1000n, 3) : pad(micros, 6);
+  // A day of microseconds is a safe integer, and number arithmetic is faster.
+  const time = Number(value);
+  const micros = time % 1_000_000;
+  const seconds = (time - micros) / 1_000_000;
+  const digits = String(1_000_000 + micros);
+  const fraction = micros % 1000 === 0 ? digits.slice(1, 4) : digits.slice(1);
 
-  return `${pad(hours, 2)}:${pad(minutes, 2)}:${pad(seconds, 2)}.${fraction}`;
+  return `${twoDigits(Math.floor(seconds / 3600))}:${twoDigits(
+    Math.floor(seconds / 60) % 60
+  )}:${twoDigits(seconds % 60)}.${fraction}`;
 }
 
 /** Format a TIMETZ the way DuckDB prints it, for example 12:00:00.5-02. */

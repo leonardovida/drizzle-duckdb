@@ -25,6 +25,7 @@ import {
   dateSubMillisecondMicros,
   dateToMicros,
   intervalToString,
+  timeTzToString,
   parseTimestampString,
   timeFromMicros,
   timestampStringFromMicros,
@@ -185,8 +186,8 @@ function parseStructSchema(
     const trimmed = part.trim();
     if (!trimmed) continue;
     const match =
-      /^"((?:[^"]|"")+)"\s+(.*)$/i.exec(trimmed) ??
-      /^([^\s"]+)\s+(.*)$/i.exec(trimmed);
+      /^"((?:[^"]|"")+)"\s+(.*)$/s.exec(trimmed) ??
+      /^([^\s"]+)\s+(.*)$/s.exec(trimmed);
     if (!match) continue;
 
     const [, key, type] = match;
@@ -217,7 +218,7 @@ function arrayElementType(typeHint: string | undefined): string | undefined {
     return trimmed.slice(0, -2);
   }
 
-  const fixedArrayMatch = /^(.*)\[\d+\]$/.exec(trimmed);
+  const fixedArrayMatch = /^(.*)\[\d+\]$/s.exec(trimmed);
   return fixedArrayMatch?.[1]?.trim();
 }
 
@@ -332,6 +333,38 @@ function decimalTypeOf(values: unknown): string {
   return `DECIMAL(38, ${Math.min(scale(values), 38)})`;
 }
 
+/**
+ * Lists, structs and maps read TIME as bigint microseconds, and TIMETZ and
+ * INTERVAL as objects. Returns the text DuckDB casts back to those types.
+ */
+function nestedTimeString(
+  value: unknown,
+  typeHint: string | undefined
+): string | undefined {
+  if (!typeHint || value === null) return undefined;
+  if (typeof value === 'bigint') {
+    return /^\s*TIME(\s+WITHOUT\s+TIME\s+ZONE)?\s*$/i.test(typeHint)
+      ? timeFromMicros(value)
+      : undefined;
+  }
+  if (typeof value !== 'object') return undefined;
+  if (/^\s*INTERVAL\s*$/i.test(typeHint) && isIntervalParts(value)) {
+    return intervalToString(
+      Number(value.months),
+      Number(value.days),
+      BigInt(value.micros)
+    );
+  }
+  if (
+    /^\s*(TIMETZ|TIME\s+WITH\s+TIME\s+ZONE)\s*$/i.test(typeHint) &&
+    'micros' in value &&
+    'offset' in value
+  ) {
+    return timeTzToString(BigInt(value.micros as bigint), Number(value.offset));
+  }
+  return undefined;
+}
+
 function valueToSqlLiteral(value: unknown, typeHint?: string): SQL {
   if (Array.isArray(value)) {
     return buildListLiteral(value, arrayElementType(typeHint));
@@ -339,6 +372,11 @@ function valueToSqlLiteral(value: unknown, typeHint?: string): SQL {
 
   if (isSQLWrapper(value)) {
     return sql`${value}`;
+  }
+
+  const time = nestedTimeString(value, typeHint);
+  if (time !== undefined) {
+    return sql.raw(stringLiteral(time));
   }
 
   if (isRecord(value)) {
@@ -454,7 +492,8 @@ export const duckDbMap = <TData extends Record<string, any>>(
     dataType() {
       return `MAP (${options.keyType ?? 'STRING'}, ${valueType})`;
     },
-    toDriver(value: TData) {
+    toDriver(input: TData) {
+      const value = mapRecord(input);
       // An empty map has no items to infer its key and value types from.
       if (
         Object.keys(value).length === 0 ||
@@ -477,6 +516,35 @@ export const duckDbMap = <TData extends Record<string, any>>(
       return value as TData;
     },
   })(name);
+
+/**
+ * A MAP as an object. Also takes the `{ key, value }` entries that a MAP
+ * reads as by default, and a JS Map, which has no own properties.
+ */
+function mapRecord(
+  input: Record<string, unknown> | Map<unknown, unknown>
+): Record<string, unknown> {
+  let entries: Iterable<[key: unknown, value: unknown]>;
+  if (input instanceof Map) {
+    entries = input;
+  } else if (Array.isArray(input)) {
+    entries = input.map((entry): [unknown, unknown] => {
+      if (!isRecord(entry) || !('key' in entry)) {
+        throw new Error(
+          'duckDbMap() needs an object, a Map or an array of { key, value } entries.'
+        );
+      }
+      return [entry.key, entry.value];
+    });
+  } else {
+    return input;
+  }
+  const record: Record<string, unknown> = {};
+  for (const [key, value] of entries) {
+    assignOwnProperty(record, mapKeyString(key, undefined), value);
+  }
+  return record;
+}
 
 /**
  * Object keys for a decoded MAP. Dates use DuckDB's text, not the host's

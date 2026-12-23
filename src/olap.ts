@@ -410,12 +410,20 @@ export class OlapBuilder<
       add(alias, expr, 'measure');
     });
 
+    // DuckDB matches a grouped expression by its text, where the same value has
+    // a different parameter number, and reads an alias that is also a column
+    // name as the column. The position in the select list names the key itself.
+    const positions = Object.keys(selection);
+    const groupBy = this.keys.map(([alias, key]) =>
+      is(key, Column) ? key : sql.raw(String(positions.indexOf(alias) + 1))
+    );
+
     // $dynamic() only widens the builder type so orderBy can be applied
     // conditionally. It returns the same builder at runtime.
     const query = this.db
       .select(selection as SelectedFields)
       .from(this.source)
-      .groupBy(...this.keys.map(([, key]) => key))
+      .groupBy(...groupBy)
       .$dynamic();
 
     return this.orderByClauses.length > 0

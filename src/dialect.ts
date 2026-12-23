@@ -488,6 +488,9 @@ export class DuckDBDialect extends PgDialect {
     const latestMigrationQuery = sql`select hash, created_at from ${migrationTable} order by created_at desc limit 1`;
     const appliedHashesQuery = sql`select distinct hash from ${migrationTable}`;
 
+    // Names the migration statement that is running, for its error message.
+    let failedAt: string | undefined;
+
     const applyPendingMigrations = () =>
       session.transaction(async (tx) => {
         // Read the journal inside the transaction on every attempt, so a
@@ -512,9 +515,11 @@ export class DuckDBDialect extends PgDialect {
             lastAppliedMillis === undefined ||
             lastAppliedMillis < migration.folderMillis
           ) {
-            for (const stmt of migration.sql) {
+            for (const [index, stmt] of migration.sql.entries()) {
+              failedAt = `Migration ${JSON.stringify(migration.name)} failed at statement ${index + 1} of ${migration.sql.length}`;
               await tx.execute(sql.raw(stmt));
             }
+            failedAt = undefined;
 
             await tx.execute(
               isDuckLake
@@ -555,6 +560,7 @@ export class DuckDBDialect extends PgDialect {
     // database makes schema creation or migration DDL fail with a
     // write-write conflict, so retry the whole run with backoff.
     for (let attempt = 1; ; attempt += 1) {
+      failedAt = undefined;
       try {
         await setupJournal();
         await applyPendingMigrations();
@@ -569,7 +575,9 @@ export class DuckDBDialect extends PgDialect {
           attempt >= MIGRATION_CONFLICT_MAX_ATTEMPTS ||
           !isTransactionConflictError(error)
         ) {
-          throw error;
+          if (failedAt === undefined) throw error;
+          const reason = error instanceof Error ? error.message : String(error);
+          throw new Error(`${failedAt}: ${reason}`, { cause: error });
         }
         await delay(migrationRetryDelayMs(attempt));
       }
