@@ -1,5 +1,6 @@
 import {
   blobValue,
+  DuckDBTimeValue,
   DuckDBTypeId,
   JSDuckDBValueConverter,
   JsonDuckDBValueConverter,
@@ -35,7 +36,11 @@ import { isPgArrayLiteral, parsePgArrayLiteral } from './array-literals.ts';
 import type { PgDuckClient, PgDuckField, PgDuckQueryResult } from './pgduck.ts';
 import { clearPreparedStatementCache } from './prepared-statement-cache.ts';
 import { assignOwnProperty } from './own-property.ts';
-import { rememberDroppedMicros, TIMESTAMP_INFINITY_MICROS } from './time.ts';
+import {
+  dateToMicros,
+  rememberDroppedMicros,
+  TIMESTAMP_INFINITY_MICROS,
+} from './time.ts';
 
 export type DuckDBExecutionClient = DuckDBConnection | PgDuckClient;
 export type DuckDBClientLike = DuckDBExecutionClient | DuckDBConnectionPool;
@@ -69,9 +74,10 @@ export interface ExecuteClientOptions {
   prepareCache?: PreparedStatementCacheConfig;
   /**
    * Read top-level DECIMAL columns as exact strings instead of doubles. The
-   * result lists those columns in `exactDecimalColumns`.
+   * result lists those columns in `exactDecimalColumns`. 'lists' does the
+   * same for the items of LIST and ARRAY columns.
    */
-  exactDecimals?: boolean;
+  exactDecimals?: boolean | 'lists';
   /** How a bare Date parameter binds. Defaults to a naive UTC TIMESTAMP. */
   dateParams?: DateParamType;
 }
@@ -102,6 +108,7 @@ type ResultTypeMetadataLike = ResultColumnsLike & {
   columnCount?: number;
   columnName?: (columnIndex: number) => string;
   columnTypeId?: (columnIndex: number) => number;
+  columnType?: (columnIndex: number) => DuckDBType;
 };
 
 type ResultJsonRowsLike = {
@@ -363,6 +370,9 @@ function toNodeApiValue(value: unknown, typeHint?: DuckDBType): DuckDBValue {
   // Fast path 2: primitives (most common)
   const t = typeof value;
   if (typeof value === 'bigint') {
+    // Items of a TIME list or map read as microseconds.
+    if (typeHint?.typeId === DuckDBTypeId.TIME)
+      return new DuckDBTimeValue(value);
     assertHugeIntRange(value);
     return value;
   }
@@ -397,7 +407,7 @@ function toNodeApiValue(value: unknown, typeHint?: DuckDBType): DuckDBValue {
     if (Number.isNaN(millis)) {
       throw new Error('Invalid Date parameter: cannot bind an invalid Date');
     }
-    const micros = BigInt(millis) * 1000n;
+    const micros = dateToMicros(value);
     return typeHint?.typeId === DuckDBTypeId.TIMESTAMP_TZ
       ? timestampTZValue(micros)
       : timestampValue(micros);
@@ -837,12 +847,14 @@ const PerColumnValueConverter: DuckDBValueConverter<JS> = (value, type) =>
 
 /**
  * Read top-level DECIMAL values as their exact text, which a double would
- * round, for example DECIMAL(38,10). Nested values keep `converter`.
+ * round, for example DECIMAL(38,10). `lists` does the same for list items.
+ * Other nested values keep `converter`, unless `recursive` is set.
  */
 function withExactDecimals(
   converter: DuckDBValueConverter<JS>,
   recursive = false,
-  base: DuckDBValueConverter<JS> = JSValueConverter
+  base: DuckDBValueConverter<JS> = JSValueConverter,
+  lists = false
 ): DuckDBValueConverter<JS> {
   const nested: DuckDBValueConverter<JS> = (value, type) =>
     type.typeId === DuckDBTypeId.DECIMAL
@@ -855,21 +867,42 @@ function withExactDecimals(
       ? value === null
         ? null
         : String(value)
-      : recursive && !JSON_RESULT_TYPE_IDS.has(type.typeId)
+      : (recursive || (lists && isDecimalList(type))) &&
+          !JSON_RESULT_TYPE_IDS.has(type.typeId)
         ? nested(value, type, nested)
         : converter(value, type, converter);
 }
 
-function findDecimalColumns(result: ResultTypeMetadataLike): number[] {
-  if (
-    typeof result.columnCount !== 'number' ||
-    typeof result.columnTypeId !== 'function'
+/** Whether a type is a LIST or ARRAY, at any depth, of DECIMAL items. */
+function isDecimalList(type: DuckDBType): boolean {
+  let item = type;
+  while (
+    item.typeId === DuckDBTypeId.LIST ||
+    item.typeId === DuckDBTypeId.ARRAY
   ) {
+    item = (item as DuckDBListType | DuckDBArrayType).valueType;
+  }
+  return item !== type && item.typeId === DuckDBTypeId.DECIMAL;
+}
+
+function findDecimalColumns(
+  result: ResultTypeMetadataLike,
+  lists = false
+): number[] {
+  const count = result.columnCount;
+  if (typeof count !== 'number' || typeof result.columnTypeId !== 'function') {
     return [];
   }
   const columns: number[] = [];
-  for (let index = 0; index < result.columnCount; index += 1) {
-    if (result.columnTypeId(index) === DuckDBTypeId.DECIMAL) {
+  for (let index = 0; index < count; index += 1) {
+    const typeId = result.columnTypeId(index);
+    if (
+      typeId === DuckDBTypeId.DECIMAL ||
+      (lists &&
+        (typeId === DuckDBTypeId.LIST || typeId === DuckDBTypeId.ARRAY) &&
+        result.columnType &&
+        isDecimalList(result.columnType(index)))
+    ) {
       columns.push(index);
     }
   }
@@ -884,7 +917,7 @@ function findDecimalColumns(result: ResultTypeMetadataLike): number[] {
 function convertChunkRows(
   chunks: DataChunkLike[],
   preferJson: boolean,
-  exactDecimals = false,
+  exactDecimals: ExecuteClientOptions['exactDecimals'] = false,
   recursiveDecimals = false
 ): unknown[][] {
   const convert = <T>(converter: DuckDBValueConverter<T>) => {
@@ -901,7 +934,12 @@ function convertChunkRows(
   const finish = (converter: DuckDBValueConverter<JS>) =>
     convert(
       exactDecimals || recursiveDecimals
-        ? withExactDecimals(converter, recursiveDecimals, js)
+        ? withExactDecimals(
+            converter,
+            recursiveDecimals,
+            js,
+            exactDecimals === 'lists'
+          )
         : converter
     );
 
@@ -919,7 +957,7 @@ function convertChunkRows(
 async function readResultChunkRows(
   result: ResultTypeMetadataLike &
     Required<Pick<ResultChunksLike, 'fetchAllChunks'>>,
-  exactDecimals = false,
+  exactDecimals: ExecuteClientOptions['exactDecimals'] = false,
   recursiveDecimals = false
 ): Promise<unknown[][]> {
   try {
@@ -946,15 +984,17 @@ async function materializeResultRows(
   } & ResultTypeMetadataLike &
     ResultJsonRowsLike &
     ResultChunksLike,
-  exactDecimals = false,
+  exactDecimals: ExecuteClientOptions['exactDecimals'] = false,
   recursiveDecimals = false
 ): Promise<MaterializedRows> {
   if (hasFetchAllChunks(result)) {
     const exactDecimalColumns =
-      exactDecimals || recursiveDecimals ? findDecimalColumns(result) : [];
+      exactDecimals || recursiveDecimals
+        ? findDecimalColumns(result, exactDecimals === 'lists')
+        : [];
     const rows = await readResultChunkRows(
       result,
-      exactDecimalColumns.length > 0,
+      exactDecimalColumns.length > 0 && exactDecimals,
       recursiveDecimals
     );
     return exactDecimalColumns.length > 0
@@ -1672,6 +1712,106 @@ function quoteAppendIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+/** TIMESTAMPTZ text the appender reads correctly: it ends in a UTC offset. */
+const UTC_TIMESTAMP_TEXT = /(?:Z|[+-]00(?::?00)?| UTC)$/;
+
+/**
+ * The appender casts appended text to most column types the way a bound
+ * parameter is cast, but not all. It cannot cast text to INTERVAL or INET.
+ * Its TIMESTAMPTZ cast ignores an offset other than UTC, and its TIMESTAMPTZ
+ * and TIMETZ casts read text without an offset in UTC, not in the session
+ * TimeZone. That text is cast by a query before it is appended.
+ */
+function appenderTextCast(
+  type: DuckDBType
+): { castType: string; needsCast: (text: string) => boolean } | undefined {
+  switch (type.typeId) {
+    case DuckDBTypeId.INTERVAL:
+      return { castType: 'INTERVAL', needsCast: () => true };
+    case DuckDBTypeId.TIMESTAMP_TZ:
+      return {
+        castType: 'TIMESTAMPTZ',
+        needsCast: (text) => !UTC_TIMESTAMP_TEXT.test(text),
+      };
+    case DuckDBTypeId.TIME_TZ:
+      return { castType: 'TIMETZ', needsCast: () => true };
+  }
+  const alias = (type as { alias?: string }).alias;
+  if (alias?.toUpperCase() === 'INET') {
+    return { castType: 'INET', needsCast: () => true };
+  }
+  if (type.typeId === DuckDBTypeId.LIST || type.typeId === DuckDBTypeId.ARRAY) {
+    const { valueType, length } = type as DuckDBListType & { length?: number };
+    const item = appenderTextCast(valueType);
+    return (
+      item && {
+        castType: `${item.castType}[${length ?? ''}]`,
+        needsCast: item.needsCast,
+      }
+    );
+  }
+  return undefined;
+}
+
+/** Whether a cell holds text that needs its cast, in a list at any depth. */
+function hasTextToCast(
+  value: unknown,
+  needsCast: (text: string) => boolean
+): boolean {
+  return typeof value === 'string'
+    ? needsCast(value)
+    : Array.isArray(value) &&
+        value.some((item) => hasTextToCast(item, needsCast));
+}
+
+/**
+ * Read the cells of the columns whose text the appender casts differently
+ * from a bound parameter, and cast their distinct strings in one query. A
+ * list is cast whole. Each cell is read once, so a column's defaultFn runs
+ * once per row, as for the other columns.
+ */
+async function castAppenderText(
+  connection: DuckDBConnection,
+  columnTypes: readonly DuckDBType[],
+  rowCount: number,
+  valueAt: (rowIndex: number, columnIndex: number) => unknown
+): Promise<
+  Map<number, { values: unknown[]; casts: Map<unknown, DuckDBValue> }>
+> {
+  const result = new Map<
+    number,
+    { values: unknown[]; casts: Map<unknown, DuckDBValue> }
+  >();
+  for (let columnIndex = 0; columnIndex < columnTypes.length; columnIndex++) {
+    const cast = appenderTextCast(columnTypes[columnIndex]!);
+    if (!cast) continue;
+    const values = new Array<unknown>(rowCount);
+    const texts = new Set<unknown>();
+    for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
+      const value = valueAt(rowIndex, columnIndex);
+      values[rowIndex] = value;
+      if (hasTextToCast(value, cast.needsCast)) texts.add(value);
+    }
+    const casts = new Map<unknown, DuckDBValue>();
+    if (texts.size > 0) {
+      const list = [...texts];
+      const typed = typedNodeApiParam(
+        listValue(list.map((value) => toNodeApiValue(value)))
+      )!;
+      const reader = await connection.runAndReadAll(
+        `select cast($1 as ${cast.castType}[]) as v`,
+        [typed.value],
+        [typed.type]
+      );
+      const items = (reader.getRows()[0]?.[0] as { items?: DuckDBValue[] })
+        ?.items;
+      list.forEach((value, index) => casts.set(value, items?.[index] ?? null));
+    }
+    result.set(columnIndex, { values, casts });
+  }
+  return result;
+}
+
 /**
  * Append rows through node-api's appender, which skips SQL parsing and
  * parameter binding. `bindRows` receives the table's column names in catalog
@@ -1702,6 +1842,15 @@ export async function appendRowsOnClient(
       // The appender exposes column types but not names.
       const probe = await connection.run(`select * from ${qualified} limit 0`);
       const columnNames = probe.columnNames();
+      const valueAt = bindRows(columnNames);
+      // Cast before the appender opens, so the cast query does not run while
+      // rows are buffered.
+      const castColumns = await castAppenderText(
+        connection,
+        columnNames.map((_, index) => probe.columnType(index)),
+        rowCount,
+        valueAt
+      );
       const appender = (await connection.createAppender(
         target.table,
         target.schema ?? null
@@ -1717,18 +1866,22 @@ export async function appendRowsOnClient(
         const columnTypes = columnNames.map((_, index) =>
           appender.columnType(index)
         );
-        const valueAt = bindRows(columnNames);
         for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
           for (
             let columnIndex = 0;
             columnIndex < columnTypes.length;
             columnIndex += 1
           ) {
-            appendCell(
-              appender,
-              valueAt(rowIndex, columnIndex),
-              columnTypes[columnIndex] as DuckDBType
-            );
+            const columnType = columnTypes[columnIndex] as DuckDBType;
+            const cast = castColumns.get(columnIndex);
+            const value = cast
+              ? cast.values[rowIndex]
+              : valueAt(rowIndex, columnIndex);
+            if (cast?.casts.has(value)) {
+              appender.appendValue(cast.casts.get(value)!, columnType);
+            } else {
+              appendCell(appender, value, columnType);
+            }
           }
           appender.endRow();
         }

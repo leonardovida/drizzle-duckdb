@@ -8,6 +8,7 @@ import {
   wrapBlob,
   wrapJson,
   wrapTimestamp,
+  withAppendValue,
   type ListValueWrapper,
   type ArrayValueWrapper,
   type MapValueWrapper,
@@ -16,11 +17,19 @@ import {
   type TimestampValueWrapper,
 } from './value-wrappers-core.ts';
 import { coerceArrayString as parseArrayString } from './array-literals.ts';
+import {
+  arrayItemColumn,
+  arraySuffix,
+  pgArrayItemType,
+} from './array-types.ts';
+import { assignOwnProperty } from './own-property.ts';
 import { splitTopLevel } from './sql/split-top-level.ts';
 import {
   dateStringFromDate,
+  dateSubMillisecondMicros,
   dateToMicros,
   intervalToString,
+  timeTzToString,
   parseTimestampString,
   timeFromMicros,
   timestampStringFromMicros,
@@ -166,8 +175,8 @@ function parseStructSchema(
     const trimmed = part.trim();
     if (!trimmed) continue;
     const match =
-      /^"((?:[^"]|"")+)"\s+(.*)$/i.exec(trimmed) ??
-      /^([^\s"]+)\s+(.*)$/i.exec(trimmed);
+      /^"((?:[^"]|"")+)"\s+(.*)$/s.exec(trimmed) ??
+      /^([^\s"]+)\s+(.*)$/s.exec(trimmed);
     if (!match) continue;
 
     const [, key, type] = match;
@@ -194,7 +203,7 @@ function arrayElementType(typeHint: string | undefined): string | undefined {
     return trimmed.slice(0, -2);
   }
 
-  const fixedArrayMatch = /^(.*)\[\d+\]$/.exec(trimmed);
+  const fixedArrayMatch = /^(.*)\[\d+\]$/s.exec(trimmed);
   return fixedArrayMatch?.[1]?.trim();
 }
 
@@ -251,7 +260,19 @@ export function formatLiteral(value: unknown, typeHint?: string): string {
       ? value
       : (JSON.stringify(value) ?? String(value));
 
-  return `'${str.replace(/'/g, "''")}'`;
+  return stringLiteral(str);
+}
+
+/**
+ * A SQL string literal. DuckDB's parser stops reading the statement at a NUL
+ * character, so a string that holds one is spelled with chr(0).
+ */
+function stringLiteral(value: string): string {
+  const quote = (part: string) => `'${part.replace(/'/g, "''")}'`;
+  if (!value.includes('\0')) {
+    return quote(value);
+  }
+  return `(${value.split('\0').map(quote).join(' || chr(0) || ')})`;
 }
 
 export function buildListLiteral(values: unknown[], elementType?: string): SQL {
@@ -274,8 +295,60 @@ export function normalizeArrayPredicateValue<T>(
 }
 
 /** The element type of a list or array column, used to type literal values. */
-function columnElementType(column: SQLWrapper): string | undefined {
-  return is(column, Column) ? arrayElementType(column.getSQLType()) : undefined;
+function columnElementType(
+  column: SQLWrapper,
+  values: unknown
+): string | undefined {
+  if (!is(column, Column)) return undefined;
+  const suffix = arraySuffix(column);
+  if (!suffix) return arrayElementType(column.getSQLType());
+  const itemType = /^numeric$/i.test(arrayItemColumn(column).getSQLType())
+    ? decimalTypeOf(values)
+    : pgArrayItemType(column);
+  return itemType
+    ? itemType + suffix.slice(2)
+    : arrayElementType(column.getSQLType());
+}
+
+/** A DECIMAL type that holds every fractional digit of these values. */
+function decimalTypeOf(values: unknown): string {
+  const scale = (value: unknown): number =>
+    Array.isArray(value)
+      ? Math.max(0, ...value.map(scale))
+      : (/\.(\d+)$/.exec(String(value))?.[1]?.length ?? 0);
+  return `DECIMAL(38, ${Math.min(scale(values), 38)})`;
+}
+
+/**
+ * Lists, structs and maps read TIME as bigint microseconds, and TIMETZ and
+ * INTERVAL as objects. Returns the text DuckDB casts back to those types.
+ */
+function nestedTimeString(
+  value: unknown,
+  typeHint: string | undefined
+): string | undefined {
+  if (!typeHint || value === null) return undefined;
+  if (typeof value === 'bigint') {
+    return /^\s*TIME(\s+WITHOUT\s+TIME\s+ZONE)?\s*$/i.test(typeHint)
+      ? timeFromMicros(value)
+      : undefined;
+  }
+  if (typeof value !== 'object') return undefined;
+  if (/^\s*INTERVAL\s*$/i.test(typeHint) && isIntervalParts(value)) {
+    return intervalToString(
+      Number(value.months),
+      Number(value.days),
+      BigInt(value.micros)
+    );
+  }
+  if (
+    /^\s*(TIMETZ|TIME\s+WITH\s+TIME\s+ZONE)\s*$/i.test(typeHint) &&
+    'micros' in value &&
+    'offset' in value
+  ) {
+    return timeTzToString(BigInt(value.micros as bigint), Number(value.offset));
+  }
+  return undefined;
 }
 
 function valueToSqlLiteral(value: unknown, typeHint?: string): SQL {
@@ -285,6 +358,11 @@ function valueToSqlLiteral(value: unknown, typeHint?: string): SQL {
 
   if (isSQLWrapper(value)) {
     return sql`${value}`;
+  }
+
+  const time = nestedTimeString(value, typeHint);
+  if (time !== undefined) {
+    return sql.raw(stringLiteral(time));
   }
 
   if (isRecord(value)) {
@@ -391,7 +469,8 @@ export const duckDbMap = <TData extends Record<string, any>>(
     dataType() {
       return `MAP (${options.keyType ?? 'STRING'}, ${valueType})`;
     },
-    toDriver(value: TData) {
+    toDriver(input: TData) {
+      const value = mapRecord(input);
       // An empty map has no items to infer its key and value types from.
       if (
         Object.keys(value).length === 0 ||
@@ -414,6 +493,35 @@ export const duckDbMap = <TData extends Record<string, any>>(
       return value as TData;
     },
   })(name);
+
+/**
+ * A MAP as an object. Also takes the `{ key, value }` entries that a MAP
+ * reads as by default, and a JS Map, which has no own properties.
+ */
+function mapRecord(
+  input: Record<string, unknown> | Map<unknown, unknown>
+): Record<string, unknown> {
+  let entries: Iterable<[key: unknown, value: unknown]>;
+  if (input instanceof Map) {
+    entries = input;
+  } else if (Array.isArray(input)) {
+    entries = input.map((entry): [unknown, unknown] => {
+      if (!isRecord(entry) || !('key' in entry)) {
+        throw new Error(
+          'duckDbMap() needs an object, a Map or an array of { key, value } entries.'
+        );
+      }
+      return [entry.key, entry.value];
+    });
+  } else {
+    return input;
+  }
+  const record: Record<string, unknown> = {};
+  for (const [key, value] of entries) {
+    assignOwnProperty(record, mapKeyString(key, undefined), value);
+  }
+  return record;
+}
 
 /**
  * Object keys for a decoded MAP. Dates use DuckDB's text, not the host's
@@ -702,8 +810,10 @@ function resolveTimeType(options: TimeOptions): DuckDbTimeType {
 function timestampLiteral(value: Date | string, withTimezone: boolean): string {
   if (value instanceof Date) {
     // DuckDB rejects the signed six-digit year in extended ISO strings.
-    const time = value.toISOString().split('T')[1]!.replace('Z', '+00');
-    return `${dateStringFromDate(value)} ${time}`;
+    const time = value.toISOString().split('T')[1]!.replace('Z', '');
+    const micros = dateSubMillisecondMicros(value);
+    const digits = micros ? String(micros).padStart(3, '0') : '';
+    return `${dateStringFromDate(value)} ${time}${digits}+00`;
   }
 
   const parts = parseTimestampString(value);
@@ -814,8 +924,12 @@ export const duckDbTimestamp = <TMode extends TimestampMode = 'date'>(
         return wrapTimestamp(value, withTimezone, options.precision);
       }
 
-      return sql.raw(
-        `${duckDbType} '${timestampLiteral(value, withTimezone)}'`
+      const text = timestampLiteral(value, withTimezone);
+      const isMicros =
+        duckDbType === 'TIMESTAMP' || duckDbType === 'TIMESTAMPTZ';
+      return withAppendValue(
+        sql.raw(`${duckDbType} '${text}'`),
+        isMicros ? wrapTimestamp(value, withTimezone, options.precision) : text
       );
     },
     fromDriver(value: Date | string | SQL | TimestampValueWrapper) {
@@ -885,7 +999,10 @@ export function duckDbArrayContains<T>(
   column: SQLWrapper,
   values: ArrayPredicateValue<T>
 ): SQL {
-  const rhs = normalizeArrayPredicateValue(values, columnElementType(column));
+  const rhs = normalizeArrayPredicateValue(
+    values,
+    columnElementType(column, values)
+  );
   return sql`array_has_all(${column}, ${rhs})`;
 }
 
@@ -893,7 +1010,10 @@ export function duckDbArrayContained<T>(
   column: SQLWrapper,
   values: ArrayPredicateValue<T>
 ): SQL {
-  const rhs = normalizeArrayPredicateValue(values, columnElementType(column));
+  const rhs = normalizeArrayPredicateValue(
+    values,
+    columnElementType(column, values)
+  );
   return sql`array_has_all(${rhs}, ${column})`;
 }
 
@@ -901,6 +1021,9 @@ export function duckDbArrayOverlaps<T>(
   column: SQLWrapper,
   values: ArrayPredicateValue<T>
 ): SQL {
-  const rhs = normalizeArrayPredicateValue(values, columnElementType(column));
+  const rhs = normalizeArrayPredicateValue(
+    values,
+    columnElementType(column, values)
+  );
   return sql`array_has_any(${column}, ${rhs})`;
 }

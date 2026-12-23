@@ -1246,9 +1246,15 @@ const NUMBER_DEFAULTS: readonly DefaultLiteral[] = ['number'];
 const STRING_DEFAULTS: readonly DefaultLiteral[] = ['string'];
 
 export function normalizeTypeLiteral(raw: string): string {
-  const trimmed = raw.trim().replace(/\s+/g, ' ');
+  // Spaces inside quotes belong to a field name or an ENUM value.
+  const trimmed = raw
+    .trim()
+    .replace(
+      /("(?:[^"]|"")*"|'(?:[^']|'')*')|\s+/g,
+      (_, quoted?: string) => quoted ?? ' '
+    );
 
-  const arrayMatch = /^(.*?)(\[(?:\d+)?\])$/.exec(trimmed);
+  const arrayMatch = /^(.*?)(\[(?:\d+)?\])$/s.exec(trimmed);
   if (arrayMatch) {
     const [, base, suffix] = arrayMatch;
     return `${normalizeTypeLiteral(base ?? '')}${suffix ?? ''}`;
@@ -1273,7 +1279,7 @@ export function normalizeTypeLiteral(raw: string): string {
 // DuckDB permits null list elements, struct fields and map values.
 function nestedValueType(raw: string): string {
   const type = normalizeTypeLiteral(raw);
-  const array = /^(.*)\[\d*\]$/.exec(type);
+  const array = /^(.*)\[\d*\]$/s.exec(type);
   if (array) return `Array<${nestedValueType(array[1]!)} | null>`;
   if (type.startsWith('STRUCT')) {
     const fields = parseStructFields(
@@ -1393,7 +1399,7 @@ function mapDuckDbType(
     };
   }
 
-  const arrayMatch = /^(.*)\[(\d+)\]$/.exec(upper);
+  const arrayMatch = /^(.*)\[(\d+)\]$/s.exec(upper);
   if (arrayMatch) {
     imports.local.add('duckDbArray');
     const [, base, length] = arrayMatch;
@@ -1404,7 +1410,7 @@ function mapDuckDbType(
     };
   }
 
-  const listMatch = /^(.*)\[\]$/.exec(upper);
+  const listMatch = /^(.*)\[\]$/s.exec(upper);
   if (listMatch) {
     imports.local.add('duckDbList');
     const [, base] = listMatch;
@@ -1682,8 +1688,8 @@ export function parseStructFields(
     const trimmed = part.trim();
     if (!trimmed) continue;
     const match =
-      /^"((?:[^"]|"")+)"\s+(.*)$/i.exec(trimmed) ??
-      /^([^\s"]+)\s+(.*)$/i.exec(trimmed);
+      /^"((?:[^"]|"")+)"\s+(.*)$/s.exec(trimmed) ??
+      /^([^\s"]+)\s+(.*)$/s.exec(trimmed);
     if (!match) {
       continue;
     }

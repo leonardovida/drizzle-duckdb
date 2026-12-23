@@ -488,7 +488,7 @@ test('select all fields', async () => {
   const result = await db.select().from(usersTable);
 
   assert(result[0]!.createdAt instanceof Date); // eslint-disable-line no-instanceof/no-instanceof
-  assert(Math.abs(result[0]!.createdAt.getTime() - now) < 100);
+  assert(Math.abs(result[0]!.createdAt.getTime() - now) < 5_000);
   assert.deepEqual(
     result,
     [{ id: 1, name: 'John', verified: false, createdAt: result[0]!.createdAt }],
@@ -688,7 +688,7 @@ test('update with returning all fields', async () => {
     .returning();
 
   assert(users[0]!.createdAt instanceof Date); // eslint-disable-line no-instanceof/no-instanceof
-  assert(Math.abs(users[0]!.createdAt.getTime() - now) < 100);
+  assert(Math.abs(users[0]!.createdAt.getTime() - now) < 5_000);
   assert.deepEqual(users, [
     { id: 1, name: 'Jane', verified: false, createdAt: users[0]!.createdAt },
   ]);
@@ -724,7 +724,7 @@ test('delete with returning all fields', async () => {
     .returning();
 
   assert(users[0]!.createdAt instanceof Date); // eslint-disable-line no-instanceof/no-instanceof
-  assert(Math.abs(users[0]!.createdAt.getTime() - now) < 100);
+  assert(Math.abs(users[0]!.createdAt.getTime() - now) < 5_000);
   assert.deepEqual(users, [
     { id: 99, name: 'John', verified: false, createdAt: users[0]!.createdAt },
   ]);

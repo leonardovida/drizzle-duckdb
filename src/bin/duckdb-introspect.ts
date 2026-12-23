@@ -210,10 +210,14 @@ async function main() {
   }
 
   checkOutputPaths(options);
-  const instanceOptions =
-    options.url.startsWith('md:') && process.env.MOTHERDUCK_TOKEN
-      ? { motherduck_token: process.env.MOTHERDUCK_TOKEN }
-      : undefined;
+  let instanceOptions: Record<string, string> | undefined;
+  if (options.url.startsWith('md:') && process.env.MOTHERDUCK_TOKEN) {
+    instanceOptions = { motherduck_token: process.env.MOTHERDUCK_TOKEN };
+  } else if (isLocalDatabasePath(options.url) && !options.ducklake) {
+    // Works on write-protected files and next to other readers. Attaching a
+    // DuckLake catalog can need write access.
+    instanceOptions = { access_mode: 'READ_ONLY' };
+  }
 
   const instance = await DuckDBInstance.create(options.url, instanceOptions);
   const connection = await instance.connect();
