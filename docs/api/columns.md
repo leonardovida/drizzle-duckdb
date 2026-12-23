@@ -362,6 +362,14 @@ const events = pgTable('events', {
 | `duckDbType`   | `'TIMESTAMP'`, `'TIMESTAMPTZ'`, `'TIMESTAMP_S'`, `'TIMESTAMP_MS'`, `'TIMESTAMP_NS'`, `'TIMESTAMPTZ_NS'` | from `withTimezone` | Pick a DuckDB storage variant    |
 | `bindMode`     | `'auto'`, `'bind'`, `'literal'`                                                                         | `'auto'`            | How values are sent. See below   |
 
+In the default `date` mode, the column's TypeScript type is `Date | string`, because a `Date` cannot hold `infinity` and DuckDB's text is returned for it. If a column has no infinite values, narrow it in the table definition:
+
+```typescript
+createdAt: duckDbTimestamp('created_at').$type<Date>(),
+```
+
+`duckDbDate()` takes a string or a `Date` and reads as DuckDB's date text, such as `'2024-01-15'`.
+
 `bindMode` controls how inserted values reach DuckDB:
 
 - `'auto'`: bind a native timestamp parameter on Node.js. Use a SQL literal on Bun or when `DRIZZLE_DUCKDB_FORCE_LITERAL_TIMESTAMPS` is set to a non-empty value other than `0`.

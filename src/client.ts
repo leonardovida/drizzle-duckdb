@@ -44,6 +44,7 @@ import {
   readChunkRows,
   readChunkObjects,
   readChunkColumns,
+  type ColumnValueConverter,
   type DataChunkLike,
   type ResultChunks,
   decimalText,
@@ -847,10 +848,17 @@ function jsConverterFor(
  * so a column's shape does not depend on what else is selected. Nested values
  * use the JS converter, as they do in a result without such columns.
  */
-const PerColumnValueConverter: DuckDBValueConverter<JS> = (value, type) =>
-  JSON_RESULT_TYPE_IDS.has(type.typeId)
-    ? JsonDuckDBValueConverter(value, type, JsonDuckDBValueConverter)
-    : JSValueConverter(value, type, JSValueConverter);
+const PerColumnValueConverter: ColumnValueConverter = Object.assign(
+  ((value, type) =>
+    JSON_RESULT_TYPE_IDS.has(type.typeId)
+      ? JsonDuckDBValueConverter(value, type, JsonDuckDBValueConverter)
+      : JSValueConverter(
+          value,
+          type,
+          JSValueConverter
+        )) as DuckDBValueConverter<JS>,
+  { nestedConverter: () => JSValueConverter }
+);
 
 /** Fallback for nested values and clients without scaled decimal vectors. */
 function exactDecimal(value: DuckDBValue): string | null {
@@ -874,13 +882,22 @@ function withExactDecimals(
     type.typeId === DuckDBTypeId.DECIMAL
       ? exactDecimal(value)
       : base(value, type, nested);
-  return (value, type) =>
+  const isNestedExact = (type: DuckDBType) =>
+    (recursive || (lists && isDecimalList(type))) &&
+    !JSON_RESULT_TYPE_IDS.has(type.typeId);
+  const convert: DuckDBValueConverter<JS> = (value, type) =>
     type.typeId === DuckDBTypeId.DECIMAL
       ? exactDecimal(value)
-      : (recursive || (lists && isDecimalList(type))) &&
-          !JSON_RESULT_TYPE_IDS.has(type.typeId)
+      : isNestedExact(type)
         ? nested(value, type, nested)
         : converter(value, type, converter);
+  return Object.assign(convert, {
+    nestedConverter: (type: DuckDBType) =>
+      isNestedExact(type)
+        ? nested
+        : ((converter as ColumnValueConverter).nestedConverter?.(type) ??
+          converter),
+  });
 }
 
 /** Whether a type is a LIST or ARRAY, at any depth, of DECIMAL items. */
