@@ -2,6 +2,7 @@ import {
   Column,
   SQL,
   StringChunk,
+  Subquery,
   getColumnTable,
   getTableName,
   is,
@@ -26,6 +27,7 @@ import {
   dateSubMillisecondMicros,
   intervalToString,
   timeFromMicros,
+  timeTzToString,
 } from '../time.ts';
 
 type SQLInternal<T = unknown> = SQL<T> & {
@@ -119,6 +121,14 @@ export function resolveFieldDecoder(
     return (field as SQLInternal).decoder;
   }
 
+  if (is(field, Subquery)) {
+    // A scalar subquery has one field, which decodes its value.
+    const [selected] = Object.values(field._.selectedFields);
+    return selected === undefined
+      ? passthroughDecoder
+      : resolveFieldDecoder(selected);
+  }
+
   const fieldSql = getFieldSql(field as SQLCarrier);
 
   // `sql\`${customColumn}\`.as('x')` without mapWith() still decodes with the
@@ -145,7 +155,7 @@ function fieldTableName(field: unknown): string | undefined {
 
 /**
  * The top-level keys of a joined selection whose object becomes null when
- * every column under it is null: those whose columns all come from one table
+ * every value under it is null: those whose columns all come from one table
  * that a left, right or full join can leave out. Unlike drizzle-orm's own
  * version, this one also sees columns wrapped by the driver's field aliases.
  */
@@ -156,7 +166,7 @@ export function resolveNullableObjectPaths(
   if (!joinsNotNullableMap) return undefined;
   const tableOf = new Map<string, string | false>();
   for (const { path, field } of columns) {
-    if (path.length !== 2) continue;
+    if (path.length < 2) continue;
     const tableName = fieldTableName(field);
     if (tableName === undefined) continue;
     const key = path[0]!;
@@ -354,7 +364,24 @@ export function normalizeTime(value: unknown): string | unknown {
   if (value instanceof Date) {
     return value.toISOString().split('T')[1]!.replace('Z', '');
   }
+  if (isTimeTzValue(value)) {
+    return timeTzToString(value.micros, value.offset);
+  }
   return value;
+}
+
+/** Nested TIMETZ values. Top-level ones already arrive as DuckDB's text. */
+function isTimeTzValue(
+  value: unknown
+): value is { micros: bigint; offset: number } {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    'offset' in value &&
+    'micros' in value &&
+    typeof value.micros === 'bigint' &&
+    typeof value.offset === 'number'
+  );
 }
 
 /**
@@ -401,6 +428,22 @@ function decodesInet(decoder: DriverValueDecoder<unknown, unknown>): boolean {
  * Drizzle's relational mapper can decode the normalized value itself.
  */
 function compileValueNormalizerOptional(
+  decoder: DriverValueDecoder<unknown, unknown>
+): ((value: unknown) => unknown) | undefined {
+  const normalize = compileItemNormalizer(decoder);
+  const dimensions = is(decoder, Column)
+    ? (decoder as Column & { dimensions?: number }).dimensions
+    : undefined;
+  if (!normalize || !dimensions) return normalize;
+  // The items of an array column need what a scalar column does.
+  const items = (value: unknown, depth: number): unknown =>
+    depth > 0 && Array.isArray(value)
+      ? value.map((item) => items(item, depth - 1))
+      : normalize(value);
+  return (value) => items(value, dimensions);
+}
+
+function compileItemNormalizer(
   decoder: DriverValueDecoder<unknown, unknown>
 ): ((value: unknown) => unknown) | undefined {
   const inet = decodesInet(decoder);
@@ -664,30 +707,32 @@ function compileNestedAssignment(
 /**
  * Resolve stable field metadata once, before mapping any result rows.
  * `nullableObjectPaths` lists the top-level keys that become null when every
- * column under them is null (see resolveNullableObjectPaths()).
+ * value under them is null (see resolveNullableObjectPaths()).
  */
 export function compileResultMapper<TResult>(
   columns: readonly SelectionFieldEntry[],
   nullableObjectPaths?: readonly string[],
   codecOf?: CodecLookup
 ): (row: unknown[]) => TResult {
-  // Keep the nullable leaves grouped by output key. Once the row is built
-  // we can check those properties directly, without copying every value
-  // into a temporary array on every joined row.
-  const nullable = new Map<string, string[]>();
-  for (const key of nullableObjectPaths ?? []) nullable.set(key, []);
+  // Positions of the values under each key that can become null.
+  const nullifyTargets = (nullableObjectPaths ?? []).map(
+    (key) =>
+      [
+        key,
+        columns.flatMap(({ path }, index) =>
+          path.length > 1 && path[0] === key ? [index] : []
+        ),
+      ] as const
+  );
   const plan = columns.map(({ path, field }) => {
     const decoder = resolveFieldDecoder(field);
     const codec = codecOf && is(decoder, Column) ? codecOf(decoder) : undefined;
-    const leaves = path.length === 2 && nullable.get(path[0]!);
-    if (leaves && fieldTableName(field) !== undefined) leaves.push(path[1]!);
     return {
       path: [...path],
       map: compileValueMapper(decoder, codec),
     };
   });
   const flat = plan.every(({ path }) => path.length === 1);
-  const nullifyTargets = [...nullable].filter(([, keys]) => keys.length > 0);
 
   if (flat && nullifyTargets.length === 0) {
     const len = plan.length;
@@ -716,10 +761,9 @@ export function compileResultMapper<TResult>(
     const result: ResultRow = {};
     assignRow(result, row);
     for (const [key, leaves] of nullifyTargets) {
-      const nested = result[key] as ResultRow;
       let allNull = true;
       for (const leaf of leaves) {
-        if (nested[leaf] !== null) {
+        if (row[leaf] !== null) {
           allNull = false;
           break;
         }

@@ -73,6 +73,7 @@ import {
   type DuckDBValueKind,
 } from './value-wrappers-core.ts';
 import {
+  dateSubMillisecondMicros,
   parseTimestampString,
   subMillisecondMicros,
   TIMESTAMP_INFINITY_MICROS,
@@ -125,7 +126,8 @@ function dateToEpochMicros(value: Date): bigint {
   if (Number.isNaN(millis)) {
     throw new Error('Invalid Date parameter: cannot bind an invalid Date');
   }
-  return BigInt(millis) * 1000n;
+  // A Date read from DuckDB still matches the row it came from.
+  return BigInt(millis) * 1000n + BigInt(dateSubMillisecondMicros(value));
 }
 
 /**

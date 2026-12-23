@@ -78,7 +78,7 @@ try {
 | Read typed rows | `db.select().from(table)` |
 | Run SQL the builder cannot express | `db.execute(sql)`, which returns undecoded values |
 | Write rows, with RETURNING or ON CONFLICT | `db.insert(table).values(rows)` |
-| Load thousands of rows | `db.appendRows(table, rows)`, or `db.transaction((tx) => tx.appendRows(table, rows))` for all or nothing |
+| Load thousands of rows | `db.appendRows(table, rows)`, which appends all rows or none |
 | Read a large result | `db.executeBatches(db.select().from(table))`, which yields typed batches |
 | Grouped totals | `olap(db).from(t).groupBy({ key: t.column }).measures({ total: sumN(t.amount) }).run()` |
 | Read Parquet, CSV or JSON files | ``db.execute(sql`select * from ${readParquet('./data/*.parquet')}`)`` |
@@ -115,7 +115,7 @@ Everything from Drizzle's PgAsyncDatabase, plus:
   - a missing column whose default is not constant, such as nextval() or a random value
   - SQL expressions, duckDbStruct, duckDbVariant and duckDbUnion values, and lists or maps of objects or Buffers
   - tables with generated columns, and pg_duckdb clients
-  - It has no RETURNING or ON CONFLICT. Outside a transaction a failure can leave earlier rows of the batch in the table.
+  - It has no RETURNING or ON CONFLICT. If a row fails, no rows are appended.
 - `db.close()`: closes the pool or connection and the instance created by the connection-string forms. It interrupts running queries, waits up to 5 seconds for them to settle, then disconnects. Interrupted and later queries reject with "DuckDB connection is closed..." or "DuckDB connection pool is closed".
 - `db.$client` (connection or pool) and `db.$instance` (DuckDBInstance for connection-string forms).
 - `db.transaction(fn)`: pins one pooled connection for the whole transaction. DuckDB has no SET TRANSACTION, so passing a second argument (transaction config) rejects before the transaction begins.

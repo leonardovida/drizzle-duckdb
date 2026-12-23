@@ -41,7 +41,7 @@ Nulls work on this path. If a value needs a cast or a database default, DuckDB h
 - Use `insert()` for `duckDbStruct`, `duckDbVariant`, `duckDbUnion` and lists or maps that hold objects or Buffers. The appender cannot evaluate their SQL expressions.
 - Tables with generated columns are not supported.
 - It needs an `@duckdb/node-api` connection or pool. pg_duckdb clients throw.
-- Outside a transaction, a failure can leave earlier rows of the batch in the table. For all or nothing, use `db.transaction((tx) => tx.appendRows(table, rows))`.
+- Either every row is appended or none is. DuckDB's appender writes its buffer every 204,800 rows, so the driver opens a transaction for larger batches unless one is already open. Split a load that is too large for one transaction into several calls.
 
 ## Prepared Statements Are Not Cached
 

@@ -8,6 +8,7 @@ import {
   wrapBlob,
   wrapJson,
   wrapTimestamp,
+  withAppendValue,
   type ListValueWrapper,
   type ArrayValueWrapper,
   type MapValueWrapper,
@@ -16,10 +17,12 @@ import {
   type TimestampValueWrapper,
 } from './value-wrappers-core.ts';
 import { coerceArrayString as parseArrayString } from './array-literals.ts';
+import { arraySuffix, pgArrayItemType } from './array-types.ts';
 import { assignOwnProperty } from './own-property.ts';
 import { splitTopLevel } from './sql/split-top-level.ts';
 import {
   dateStringFromDate,
+  dateSubMillisecondMicros,
   dateToMicros,
   intervalToString,
   parseTimestampString,
@@ -306,8 +309,27 @@ export function normalizeArrayPredicateValue<T>(
 }
 
 /** The element type of a list or array column, used to type literal values. */
-function columnElementType(column: SQLWrapper): string | undefined {
-  return is(column, Column) ? arrayElementType(column.getSQLType()) : undefined;
+function columnElementType(
+  column: SQLWrapper,
+  values: unknown
+): string | undefined {
+  if (!is(column, Column)) return undefined;
+  // pg-core reports the item type of `.array()` columns without its brackets.
+  const suffix = arraySuffix(column);
+  if (!suffix) return arrayElementType(column.getSQLType());
+  const itemType = /^numeric$/i.test(column.getSQLType())
+    ? decimalTypeOf(values)
+    : pgArrayItemType(column);
+  return itemType && itemType + suffix.slice(2);
+}
+
+/** A DECIMAL type that holds every fractional digit of these values. */
+function decimalTypeOf(values: unknown): string {
+  const scale = (value: unknown): number =>
+    Array.isArray(value)
+      ? Math.max(0, ...value.map(scale))
+      : (/\.(\d+)$/.exec(String(value))?.[1]?.length ?? 0);
+  return `DECIMAL(38, ${Math.min(scale(values), 38)})`;
 }
 
 function valueToSqlLiteral(value: unknown, typeHint?: string): SQL {
@@ -809,8 +831,10 @@ function timestampLiteral(value: Date | string, withTimezone: boolean): string {
       throw new Error('Invalid Date parameter: cannot bind an invalid Date');
     }
     // DuckDB rejects the signed six-digit year in extended ISO strings.
-    const time = value.toISOString().split('T')[1]!.replace('Z', '+00');
-    return `${dateStringFromDate(value)} ${time}`;
+    const time = value.toISOString().split('T')[1]!.replace('Z', '');
+    const micros = dateSubMillisecondMicros(value);
+    const digits = micros ? String(micros).padStart(3, '0') : '';
+    return `${dateStringFromDate(value)} ${time}${digits}+00`;
   }
 
   const parts = parseTimestampString(value);
@@ -921,8 +945,12 @@ export const duckDbTimestamp = <TMode extends TimestampMode = 'date'>(
         return wrapTimestamp(value, withTimezone, options.precision);
       }
 
-      return sql.raw(
-        `${duckDbType} '${timestampLiteral(value, withTimezone)}'`
+      const text = timestampLiteral(value, withTimezone);
+      const isMicros =
+        duckDbType === 'TIMESTAMP' || duckDbType === 'TIMESTAMPTZ';
+      return withAppendValue(
+        sql.raw(`${duckDbType} '${text}'`),
+        isMicros ? wrapTimestamp(value, withTimezone, options.precision) : text
       );
     },
     fromDriver(value: Date | string | SQL | TimestampValueWrapper) {
@@ -992,7 +1020,10 @@ export function duckDbArrayContains<T>(
   column: SQLWrapper,
   values: ArrayPredicateValue<T>
 ): SQL {
-  const rhs = normalizeArrayPredicateValue(values, columnElementType(column));
+  const rhs = normalizeArrayPredicateValue(
+    values,
+    columnElementType(column, values)
+  );
   return sql`array_has_all(${column}, ${rhs})`;
 }
 
@@ -1000,7 +1031,10 @@ export function duckDbArrayContained<T>(
   column: SQLWrapper,
   values: ArrayPredicateValue<T>
 ): SQL {
-  const rhs = normalizeArrayPredicateValue(values, columnElementType(column));
+  const rhs = normalizeArrayPredicateValue(
+    values,
+    columnElementType(column, values)
+  );
   return sql`array_has_all(${rhs}, ${column})`;
 }
 
@@ -1008,6 +1042,9 @@ export function duckDbArrayOverlaps<T>(
   column: SQLWrapper,
   values: ArrayPredicateValue<T>
 ): SQL {
-  const rhs = normalizeArrayPredicateValue(values, columnElementType(column));
+  const rhs = normalizeArrayPredicateValue(
+    values,
+    columnElementType(column, values)
+  );
   return sql`array_has_any(${column}, ${rhs})`;
 }

@@ -118,8 +118,11 @@ const count = await db.appendRows(usersTable, [
   { name: 'Bob', email: 'bob@example.com' },
 ]);
 
-// All or nothing
-await db.transaction((tx) => tx.appendRows(usersTable, rows));
+// Together with other writes
+await db.transaction(async (tx) => {
+  await tx.delete(usersTable);
+  await tx.appendRows(usersTable, rows);
+});
 ```
 
 | Behavior                  | `insert()`          | `appendRows()`                                |
@@ -130,7 +133,7 @@ await db.transaction((tx) => tx.appendRows(usersTable, rows));
 | SQL values                | Yes                 | No. Throws and names the column               |
 | Struct, union and variant | Yes                 | No. Also lists and maps of objects or Buffers |
 | Generated columns         | Yes                 | No                                            |
-| On failure                | Nothing is inserted | Earlier rows may remain outside a transaction |
+| On failure                | Nothing is inserted | Nothing is appended                           |
 | pg_duckdb clients         | Yes                 | No                                            |
 
 The appender cannot evaluate a default that is not constant, such as `nextval('...')` or a random value. If a row leaves such a column out, `appendRows()` throws and names the column. Set it in every row, use `$defaultFn()` in the table definition, or use `insert()`.
