@@ -247,9 +247,10 @@ describe('introspection kitchen sink', () => {
     for (const fragment of expected) {
       expect(customSchemaTs).toContain(fragment);
     }
-    // DuckDB 1.x reports the default `1e3` as 1000.0, DuckDB 2.0 as written.
+    // DuckDB 1.x normalizes the 1e3 default to 1000.0. DuckDB 2.0 keeps the
+    // expression as written. Both are the same number in TypeScript.
     expect(customSchemaTs).toMatch(
-      /d: doublePrecision\("d"\)\.default\((?:1000\.0|1e3)\)/
+      /d: doublePrecision\("d"\)\.default\((1000\.0|1e3)\)/
     );
 
     expect(pgTimeSchemaTs).toContain(

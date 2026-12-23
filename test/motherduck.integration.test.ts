@@ -1,30 +1,33 @@
-import { DuckDBInstance } from '@duckdb/node-api';
+import { DuckDBInstance, version } from '@duckdb/node-api';
 import type { DuckDBConnection } from '@duckdb/node-api';
 import { sql, type SQL } from 'drizzle-orm';
-import {
-  doublePrecision,
-  integer,
-  pgTable,
-  timestamp,
-} from 'drizzle-orm/pg-core';
+import { taxiSampleQuery } from '../example/motherduck-nyc-taxi.ts';
 import { drizzle } from '../src';
 import { introspect } from '../src/introspect';
 import {
+  mdCreateFlightFromGitHub,
   mdCurrentEmail,
+  mdFlightUsage,
   mdGetFlightLogs,
   mdGetFlightRun,
   mdGetFlightVersion,
+  mdGetGuide,
   mdIsRoleInSession,
   mdListDives,
   mdListDiveGrantees,
   mdListFlightGrantees,
   mdListFlights,
   mdListFlightVersions,
+  mdListGitHubInstallations,
+  mdListGuides,
+  mdListGuideGrantees,
+  mdListGuideVersions,
   mdListRoleMembers,
   mdListRoles,
   mdListRolesGrantedToRole,
   mdListRolesGrantedToUser,
   mdSessionRoles,
+  mdUpdateFlightFromGitHub,
 } from '../src/motherduck.ts';
 import { mdPromptJev } from '../src/jev.ts';
 import { expect, test } from 'vitest';
@@ -111,10 +114,38 @@ async function runWithMotherDuckAccess<T>(
   }
 }
 
+test('the taxi example uses an attached share across pooled connections', async () => {
+  const db = await drizzle(':memory:', { pool: { size: 2 } });
+  try {
+    await db.execute(sql`attach ':memory:' as sample_data`);
+    await db.execute(sql`create schema sample_data.nyc`);
+    await db.execute(sql`create table sample_data.nyc.taxi as
+      select timestamp '2020-11-01' as tpep_pickup_datetime, null as passenger_count,
+             1.5 as trip_distance, 20 as total_amount, 3 as tip_amount`);
+    const sample = await taxiSampleQuery(db);
+    const [trips, totals] = await Promise.all([
+      db.select().from(sample),
+      db.execute(sql`select sum(total_amount) as amount from ${sample}`),
+    ]);
+    expect(trips).toEqual([
+      {
+        pickupTime: new Date('2020-11-01T00:00:00Z'),
+        passengerCount: null,
+        tripDistance: 1.5,
+        totalAmount: 20,
+        tipAmount: 3,
+      },
+    ]);
+    expect(totals).toEqual([{ amount: 20 }]);
+  } finally {
+    await db.close();
+  }
+});
+
 if (skipMotherduck) {
   test.skip('MotherDuck integration requires MOTHERDUCK_TOKEN');
 } else {
-  test('runs the MotherDuck nyc.taxi example against sample_data', async () => {
+  test('runs the MotherDuck NYC taxi example with or without the sample share', async () => {
     const completed = await runWithMotherDuckAccess(async () => {
       const instance = await DuckDBInstance.create('md:', {
         motherduck_token: motherduckToken,
@@ -123,29 +154,7 @@ if (skipMotherduck) {
       const db = drizzle(connection);
 
       try {
-        await db.execute(sql`
-            create or replace temp view taxi_sample as
-            select
-              vendorid,
-              tpep_pickup_datetime,
-              passenger_count,
-              trip_distance,
-              total_amount,
-              tip_amount
-            from sample_data.nyc.taxi
-            limit 50000
-          `);
-
-        const taxiSample = pgTable('taxi_sample', {
-          vendorId: integer('vendorid'),
-          pickupTime: timestamp('tpep_pickup_datetime', {
-            withTimezone: false,
-          }),
-          passengerCount: integer('passenger_count'),
-          tripDistance: doublePrecision('trip_distance'),
-          totalAmount: doublePrecision('total_amount'),
-          tipAmount: doublePrecision('tip_amount'),
-        });
+        const taxiSample = await taxiSampleQuery(db);
 
         const trips = await db
           .select({
@@ -319,7 +328,7 @@ if (skipMotherduck) {
     }
   }, 120_000);
 
-  test('Flight, Dive and session helpers expose current MotherDuck columns', async () => {
+  test('Flight, Dive, Guide and session helpers expose current MotherDuck columns', async () => {
     await runWithMotherDuckAccess(async () => {
       const instance = await DuckDBInstance.create('md:', {
         motherduck_token: motherduckToken,
@@ -337,15 +346,118 @@ if (skipMotherduck) {
         expect(
           await describeColumns(mdListFlights({ ownerOnly: true, limit: 1 }))
         ).toContain('owner_name');
+        const flightVersions = await describeColumns(
+          mdListFlightVersions(sql`uuid()`)
+        );
+        expect(flightVersions).toContain('instance_type');
+        for (const omitted of ['source_code', 'requirements_txt', 'metadata']) {
+          expect(flightVersions).not.toContain(omitted);
+        }
+        const guideColumns = [
+          'id',
+          'topic',
+          'title',
+          'description',
+          'owner_id',
+          'owner_name',
+          'access',
+          'current_version',
+          'created_at',
+          'updated_at',
+        ];
         expect(
-          await describeColumns(mdListFlightVersions(sql`uuid()`))
-        ).toContain('instance_type');
+          await describeColumns(
+            mdListGuides({
+              topic: 'analytics',
+              limit: 1,
+              reference: {
+                type: 'catalog',
+                url: 'md:sample_data',
+                schema: 'nyc',
+                table: 'taxi',
+              },
+            })
+          )
+        ).toEqual(guideColumns);
+        expect(await describeColumns(mdGetGuide(sql`uuid()`, 1))).toEqual([
+          ...guideColumns,
+          'version',
+          'version_change_comment',
+          'version_external_id',
+          'version_created_at',
+          'references',
+          'content',
+        ]);
+        expect(await describeColumns(mdListGuideVersions(sql`uuid()`))).toEqual(
+          ['version', 'change_comment', 'external_id', 'created_at']
+        );
+        expect(await describeColumns(mdListGuideGrantees(sql`uuid()`))).toEqual(
+          ['grantee_name', 'grantee_type', 'privilege']
+        );
         expect(await describeColumns(mdListDives({ limit: 1 }))).toEqual(
           expect.arrayContaining(['status', 'status_applies_to_version'])
         );
-        expect(
-          await describeColumns(mdGetFlightVersion(sql`uuid()`, 1))
-        ).toContain('metadata');
+        const detail = await describeColumns(
+          mdGetFlightVersion(sql`uuid()`, 1)
+        );
+        expect(detail).toContain('metadata');
+        if (!version().startsWith('v1.')) {
+          expect(flightVersions).toContain('origin');
+          expect(detail).toContain('origin');
+          expect(await describeColumns(mdListGitHubInstallations())).toEqual([
+            'installation_id',
+            'account_login',
+            'status',
+            'repository_selection',
+            'repositories',
+          ]);
+          // DESCRIBE binds the writes without contacting GitHub or changing a Flight.
+          const flightId = '80000000-0000-0000-0000-000000000001';
+          const create = mdCreateFlightFromGitHub({
+            github: 'example/data@main:flights/daily',
+            includeConfig: true,
+            includeSchedule: false,
+            name: 'daily',
+          });
+          const update = mdUpdateFlightFromGitHub({
+            flightId,
+            github: null,
+            name: null,
+          });
+          const summary = await describeColumns(mdListFlights());
+          for (const sync of [create, update]) {
+            expect(await describeColumns(sync)).toEqual([
+              ...summary,
+              'github',
+              'check_run_url',
+            ]);
+          }
+          const origin = await db.execute<{ column_name: string }>(sql`
+            describe select origin.github.repo_full_name, origin.github.path,
+              origin.github.ref, origin.github.commit_sha, origin.github.commit_subject,
+              origin.github.tree_sha from ${mdListFlightVersions(flightId)}
+          `);
+          expect(origin.map((field) => field.column_name)).toEqual([
+            'repo_full_name',
+            'path',
+            'ref',
+            'commit_sha',
+            'commit_subject',
+            'tree_sha',
+          ]);
+          expect(await describeColumns(mdFlightUsage())).toEqual([
+            'run_id',
+            'start_time',
+            'end_time',
+            'user_id',
+            'user_name',
+            'flight_id',
+            'flight_name',
+            'flight_size',
+            'trigger_type',
+            'flight_hours',
+          ]);
+        }
         expect(
           await describeColumns(mdListFlightGrantees(sql`uuid()`))
         ).toEqual(['grantee_name', 'grantee_type', 'privilege']);

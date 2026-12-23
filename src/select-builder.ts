@@ -13,6 +13,7 @@ import { Subquery, WithSubquery, type SQLWrapper } from 'drizzle-orm';
 import { entityKind, is } from 'drizzle-orm/entity';
 import { SelectionProxyHandler } from 'drizzle-orm/selection-proxy';
 import { SQL, type Query } from 'drizzle-orm/sql/sql';
+import { inlineCount } from './sql/inline-count.ts';
 import { aliasFields, exposeSubqueryFields } from './sql/selection.ts';
 import {
   resolveNullableObjectPaths,
@@ -94,24 +95,55 @@ function qualifySubqueryFields(select: object): void {
     );
 }
 
+type CountedClause = { limit?: unknown; offset?: unknown };
+type SelectSQL = {
+  config: CountedClause & { setOperators?: CountedClause[] };
+  dialect: DuckDBDialect;
+  getSQL(...args: unknown[]): SQL;
+};
+
+/**
+ * Render a select that becomes part of another query. DuckDB rejects bound
+ * LIMIT and OFFSET values in a correlated subquery, so they are literals
+ * here. _prepare() and toSQL()
+ * render the outermost query, which keeps its params.
+ */
+function renderNestedSelect(
+  select: SelectSQL,
+  render: SelectSQL['getSQL'],
+  args: unknown[]
+): SQL {
+  const { config } = select;
+  const clauses = [config, ...(config.setOperators ?? [])];
+  const counts = clauses.map(({ limit, offset }) => ({ limit, offset }));
+  try {
+    for (const clause of clauses) {
+      clause.limit = inlineCount(clause.limit, 'limit');
+      clause.offset = inlineCount(clause.offset, 'offset');
+    }
+    return render.apply(select, args);
+  } finally {
+    clauses.forEach((clause, index) => Object.assign(clause, counts[index]));
+  }
+}
+
 type SelectPrepareInternals = {
   session: PgSession & {
     prepareQuery(
       query: Query,
       mode: 'arrays',
       name: string | boolean,
-      mapper: unknown,
-      queryMetadata: unknown,
-      cacheConfig: unknown
+      mapper: unknown
     ): unknown;
   };
   dialect: DuckDBDialect;
-  cacheConfig: unknown;
   joinsNotNullableMap: Record<string, boolean> | undefined;
   _resolveSelection(): SelectionFieldEntry[];
-  getSQL(withCastCodecs?: boolean): SQL;
-  getUsedTables(sql: SQL): string[];
 };
+
+const renderAsyncSelect = PgAsyncSelectBase.prototype
+  .getSQL as SelectSQL['getSQL'];
+const renderSelect = PgSelectBase.prototype.getSQL as SelectSQL['getSQL'];
 
 /**
  * Select query of a database or transaction. It differs from drizzle-orm's
@@ -122,33 +154,46 @@ export class DuckDBAsyncSelectBase extends (PgAsyncSelectBase as unknown as new 
   config: SelectBaseConfig
 ) => object) {
   static readonly [entityKind]: string = 'DuckDBAsyncSelectQueryBuilder';
-  private duckMapper: unknown;
+  private duckMapper?: { fields: SelectionFieldEntry[]; mapper: unknown };
 
   constructor(config: SelectBaseConfig) {
     super(aliasSelectFields(config));
     qualifySubqueryFields(this);
   }
 
+  getSQL(...args: unknown[]): SQL {
+    return renderNestedSelect(
+      this as unknown as SelectSQL,
+      renderAsyncSelect,
+      args
+    );
+  }
+
+  toSQL(): Query {
+    const select = this as unknown as SelectSQL;
+    return select.dialect.sqlToQuery(renderAsyncSelect.call(select));
+  }
+
   /** @internal */
   _prepare(name?: string | boolean, generateName = false): unknown {
     const internals = this as unknown as SelectPrepareInternals;
     const fields = internals._resolveSelection();
-    const sequel = internals.getSQL(true);
+    const sequel = renderAsyncSelect.call(this as unknown as SelectSQL, true);
     const query = internals.dialect.sqlToQuery(sequel);
-    this.duckMapper ??= internals.dialect.mapperGenerators.rows(
-      fields as Parameters<DuckDBDialect['mapperGenerators']['rows']>[0],
-      resolveNullableObjectPaths(fields, internals.joinsNotNullableMap)
-    );
+    // Drizzle replaces the resolved selection when a join changes the row
+    // shape or nullability. A query prepared earlier keeps its own mapper.
+    if (this.duckMapper?.fields !== fields) {
+      const mapper = internals.dialect.mapperGenerators.rows(
+        fields as Parameters<DuckDBDialect['mapperGenerators']['rows']>[0],
+        resolveNullableObjectPaths(fields, internals.joinsNotNullableMap)
+      );
+      this.duckMapper = { fields, mapper };
+    }
     return internals.session.prepareQuery(
       query,
       'arrays',
       name ?? generateName,
-      this.duckMapper,
-      {
-        type: 'select',
-        tables: () => internals.getUsedTables(sequel),
-      },
-      internals.cacheConfig
+      this.duckMapper.mapper
     );
   }
 }
@@ -162,6 +207,15 @@ export class DuckDBSelectBase extends (PgSelectBase as unknown as new (
   constructor(config: SelectBaseConfig) {
     super(aliasSelectFields(config));
     qualifySubqueryFields(this);
+  }
+
+  getSQL(...args: unknown[]): SQL {
+    return renderNestedSelect(this as unknown as SelectSQL, renderSelect, args);
+  }
+
+  toSQL(): Query {
+    const select = this as unknown as SelectSQL;
+    return select.dialect.sqlToQuery(renderSelect.call(select));
   }
 }
 
@@ -200,10 +254,7 @@ export function createDuckDBSelectBuilder<
 >(
   config: SelectBuilderConfig<SelectedFields | undefined>
 ): DuckDBSelectBuilder<SelectedFields | undefined, THKT> {
-  return new DuckDBSelectBuilder<SelectedFields | undefined, THKT>({
-    ...config,
-    fields: config.fields ?? undefined,
-  });
+  return new DuckDBSelectBuilder<SelectedFields | undefined, THKT>(config);
 }
 
 export function createDuckDBSelectMethods<

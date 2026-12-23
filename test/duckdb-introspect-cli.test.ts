@@ -99,6 +99,14 @@ describe('duckdb-introspect parseArgs', () => {
     );
   });
 
+  test.each(['--database', '--out', '--json'])(
+    'rejects an empty value for %s in both forms',
+    (flag) => {
+      expect(() => parseArgs([flag, ''])).toThrow(CliUsageError);
+      expect(() => parseArgs([flag + '='])).toThrow(CliUsageError);
+    }
+  );
+
   test('rejects unknown options and stray arguments', () => {
     expect(() => parseArgs(['--url', ':memory:', '--bogus'])).toThrow(
       'Unknown option --bogus'
@@ -265,6 +273,23 @@ describe('duckdb-introspect binary targets', () => {
     };
   }
 
+  test('reads a write-protected database while another process reads it', async () => {
+    const file = path.join(cwd, 'app.duckdb');
+    fs.chmodSync(file, 0o444);
+    const reader = await DuckDBInstance.create(file, {
+      access_mode: 'READ_ONLY',
+    });
+    try {
+      const result = run();
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(result.schemaTs).toContain('pgSchema("main")');
+    } finally {
+      await closeDuckDbInstance(reader);
+      fs.chmodSync(file, 0o644);
+    }
+  }, 30_000);
+
   test('fails without writing when the database does not exist', () => {
     const result = run('--database', 'app_typo');
     expect(result.status).toBe(1);
@@ -272,6 +297,53 @@ describe('duckdb-introspect binary targets', () => {
       'Database "app_typo" not found. Attached databases: "app"\n'
     );
     expect(result.schemaTs).toBe(handWritten);
+  }, 30_000);
+
+  test('refuses colliding schema and JSON output paths before writing either one', () => {
+    const result = run('--json', './schema.ts');
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('--out and --json');
+    expect(result.schemaTs).toBe(handWritten);
+  }, 30_000);
+
+  test('refuses an alias of the local database as an output file', () => {
+    // Work on a copy so a regression cannot affect this suite's database.
+    const copy = path.join(cwd, 'copy.duckdb');
+    const alias = path.join(cwd, 'metadata.json');
+    fs.copyFileSync(path.join(cwd, 'app.duckdb'), copy);
+    const before = fs.readFileSync(copy);
+    fs.linkSync(copy, alias);
+    const result = run('--url', copy, '--json', alias);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('--json');
+    expect(result.schemaTs).toBe(handWritten);
+    expect(fs.readFileSync(copy).equals(before)).toBe(true);
+  }, 30_000);
+
+  test('refuses a local DuckLake catalog as an output before attach', () => {
+    const result = run('--ducklake-catalog', 'duckdb:schema.ts');
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('--out');
+    expect(result.schemaTs).toBe(handWritten);
+  }, 30_000);
+
+  test('an invalid JSON destination leaves an existing schema untouched', () => {
+    const result = run('--json', cwd);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('--json');
+    expect(result.schemaTs).toBe(handWritten);
+  }, 30_000);
+
+  test('writes and refreshes separate schema and JSON files', () => {
+    const metadata = path.join(cwd, 'catalog.json');
+    for (let i = 0; i < 2; i++) {
+      const result = run('--json', metadata);
+      expect(result.status).toBe(0);
+      expect(result.schemaTs).toContain('mainSchema.table("users"');
+      expect(JSON.parse(fs.readFileSync(metadata, 'utf8'))).toMatchObject([
+        { name: 'users' },
+      ]);
+    }
   }, 30_000);
 
   test('fails without creating a missing local database file', () => {

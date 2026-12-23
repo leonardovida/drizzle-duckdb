@@ -1,6 +1,9 @@
-import { DuckDBInstance } from '@duckdb/node-api';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DuckDBInstance, version as duckDbVersion } from '@duckdb/node-api';
 import type { DuckDBConnection } from '@duckdb/node-api';
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import {
   integer,
   numeric,
@@ -8,10 +11,18 @@ import {
   text,
   timestamp,
 } from 'drizzle-orm/pg-core';
-import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  expect,
+  expectTypeOf,
+  test,
+} from 'vitest';
 import {
   anyValue,
   avgN,
+  countN,
   denseRank,
   drizzle,
   lag,
@@ -20,6 +31,7 @@ import {
   lanceVectorSearch,
   lead,
   median,
+  motherDuckReadAvro,
   motherDuckReadCsvAuto,
   motherDuckReadJsonAuto,
   motherDuckReadParquet,
@@ -425,37 +437,29 @@ test('MotherDuck scan helpers support remote extension metadata functions', () =
   expect(duckLakeOptions.params).toEqual(['ducklake:md:metadata']);
 });
 
-test('MotherDuck scan helpers accept the functions MotherDuck overloads for DuckDB 2.0', () => {
+test('MotherDuck scan helpers accept the DuckDB 2.0 overloads', () => {
   const dialect = new DuckDBDialect();
 
-  const singleParquet = dialect.sqlToQuery(
-    motherDuckTableFunction(
-      'read_single_parquet_file',
-      ['s3://bucket/events.parquet'],
-      { mdRun: 'remote' }
-    )
-  );
   const pageIndex = dialect.sqlToQuery(
-    motherDuckTableFunction('parquet_page_index', [
-      's3://bucket/events.parquet',
-    ])
+    motherDuckTableFunction('parquet_page_index', ['s3://bucket/a.parquet'], {
+      mdRun: 'remote',
+    })
   );
-  const icebergFiles = dialect.sqlToQuery(
-    motherDuckTableFunction('iceberg_files', ['my_catalog.main.events'])
-  );
+  expect(pageIndex.sql).toBe('parquet_page_index($1, md_run = $2)');
+  expect(pageIndex.params).toEqual(['s3://bucket/a.parquet', 'remote']);
 
-  expect(singleParquet.sql).toContain(
-    'read_single_parquet_file($1, md_run = $2)'
+  const scanPlan = dialect.sqlToQuery(
+    motherDuckTableFunction('iceberg_scan_plan', ['my_catalog.main.events'], {
+      named: { row_filter: 'id > 10', produce_sequence_number: true },
+    })
   );
-  expect(singleParquet.params).toEqual([
-    's3://bucket/events.parquet',
-    'remote',
-  ]);
-  expect(pageIndex.sql).toContain('parquet_page_index($1)');
-  expect(icebergFiles.sql).toContain('iceberg_files($1)');
-  expect(icebergFiles.params).toEqual(['my_catalog.main.events']);
+  expect(scanPlan.sql).toBe(
+    'iceberg_scan_plan($1, row_filter = $2, produce_sequence_number = $3)'
+  );
+  expect(scanPlan.params).toEqual(['my_catalog.main.events', 'id > 10', true]);
 
   for (const name of [
+    'read_single_parquet_file',
     'read_single_csv_file',
     'read_single_json_file',
     'read_single_avro_file',
@@ -464,14 +468,54 @@ test('MotherDuck scan helpers accept the functions MotherDuck overloads for Duck
     'iceberg_partition_specs',
     'iceberg_history',
     'iceberg_refs',
+    'iceberg_files',
     'iceberg_partitions',
-    'iceberg_scan_plan',
+    'iceberg_table_properties',
+    'set_iceberg_table_properties',
+    'remove_iceberg_table_properties',
+    'iceberg_schema_properties',
+    'set_iceberg_schema_properties',
+    'remove_iceberg_schema_properties',
+    'iceberg_load_table_response',
   ] as const) {
-    expect(
-      dialect.sqlToQuery(motherDuckTableFunction(name, ['x'])).sql
-    ).toContain(`${name}($1)`);
+    expect(dialect.sqlToQuery(motherDuckTableFunction(name, ['x'])).sql).toBe(
+      `${name}($1)`
+    );
   }
 });
+
+const duckDbMajor = Number(duckDbVersion().replace(/^v/, '').split('.')[0]);
+
+test.skipIf(duckDbMajor < 2)(
+  'parquet_page_index and read_single_parquet_file run on a DuckDB 2.0 client',
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'drizzle-duckdb-pages-'));
+    const file = join(dir, 'pages.parquet');
+    try {
+      await db.execute(
+        sql`copy (select range as i from range(5)) to ${sql.raw(`'${file}'`)}`
+      );
+      const [count] = await db.execute<{ n: number }>(
+        sql`select count(*)::int as n from ${motherDuckTableFunction(
+          'read_single_parquet_file',
+          [file]
+        )}`
+      );
+      expect(count).toEqual({ n: 5 });
+      // DuckDB writes no page index for a file this small, so the scan binds
+      // and returns no rows.
+      const pages = await db.execute(
+        sql`select column_id, page_offset from ${motherDuckTableFunction(
+          'parquet_page_index',
+          [file]
+        )}`
+      );
+      expect(pages).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+);
 
 test('MotherDuck scan helpers reject unsafe named parameters', () => {
   expect(() =>
@@ -489,6 +533,34 @@ test('MotherDuck scan helpers reject invalid md_run modes', () => {
       mdRun: 'remote); drop table t; --' as 'remote',
     }).getSQL()
   ).toThrow('Invalid MotherDuck mdRun mode');
+});
+
+test('Avro accepts a list of files as one parameter and rejects conflicting options', () => {
+  const paths = ['s3://bucket/one.avro', "s3://bucket/two's.avro"] as const;
+  const query = new DuckDBDialect().sqlToQuery(
+    motherDuckReadAvro(paths, {
+      named: { filename: true },
+      mdRun: 'remote',
+    })
+  );
+  expect(query.sql).toBe('read_avro($1, filename = $2, md_run = $3)');
+  expect(query.params).toEqual([paths, true, 'remote']);
+  expect(() =>
+    motherDuckReadAvro(paths, {
+      named: { MD_RUN: 'local' },
+      mdRun: 'remote',
+    })
+  ).toThrow(/duplicate.*MD_RUN/i);
+  expect(() =>
+    motherDuckReadAvro(paths, {
+      named: { filename: true, FILENAME: false },
+    })
+  ).toThrow(/duplicate.*filename/i);
+  expect(() =>
+    motherDuckTableFunction('ducklake_table_changes', [], {
+      mdRun: 'remote',
+    })
+  ).toThrow(/does not accept md_run/);
 });
 
 test('OlapBuilder throws when from() not called', () => {
@@ -591,4 +663,39 @@ test('anyValue decodes like the column it wraps', async () => {
     seenAt: '2024-01-02 03:04:05.000',
     doubled: 2,
   });
+});
+
+test('named group keys set the result keys and type the rows', async () => {
+  await db.insert(sales).values([
+    { region: 'west', product: 'widget', qty: 2 },
+    { region: 'west', product: 'gadget', qty: 3 },
+    { region: 'east', product: 'widget', qty: 1 },
+  ]);
+
+  const rows = await olap(db)
+    .from(sales)
+    .groupBy({ region: sales.region })
+    .selectNonAggregates({ sample: sales.product }, { anyValue: true })
+    .measures({ units: sumN(sales.qty), sales: countN() })
+    .orderBy(sales.region)
+    .run();
+
+  expectTypeOf(rows).toEqualTypeOf<
+    { region: string; sample: string; units: number; sales: number }[]
+  >();
+  expect(rows).toEqual([
+    { region: 'east', sample: 'widget', units: 1, sales: 1 },
+    { region: 'west', sample: expect.any(String), units: 5, sales: 2 },
+  ]);
+  expectTypeOf(anyValue(sales.qty)).toEqualTypeOf<SQL<number>>();
+});
+
+test('groupBy({}) is rejected like a missing groupBy()', () => {
+  expect(() =>
+    olap(db)
+      .from(sales)
+      .groupBy({})
+      .measures({ units: sumN(sales.qty) })
+      .build()
+  ).toThrow('olap: .groupBy() is required');
 });

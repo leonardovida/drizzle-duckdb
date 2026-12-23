@@ -392,9 +392,9 @@ const users = pgTable('users', {
 
 // TypeScript knows the shape
 const user = await db.select().from(users);
-user[0].tags; // string[]
-user[0].metadata.role; // 'admin' | 'user' | 'guest'
-user[0].settings.theme; // 'light' | 'dark'
+user[0].tags; // string[] | null
+user[0].metadata?.role; // 'admin' | 'user' | 'guest' | undefined
+user[0].settings?.theme; // 'light' | 'dark' | undefined
 ```
 
 ## See Also

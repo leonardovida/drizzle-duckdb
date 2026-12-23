@@ -35,7 +35,7 @@ bun run example/ducklake-motherduck.ts
 const db = await drizzle({
   connection: {
     path: 'md:',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
   ducklake: {
     catalog: 'md:__ducklake_metadata_my_lake',

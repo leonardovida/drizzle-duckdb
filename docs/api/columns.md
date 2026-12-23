@@ -93,6 +93,7 @@ import {
   duckDbArray,
   duckDbStruct,
   duckDbUnion,
+  duckDbVariant,
   duckDbMap,
   duckDbJson,
   duckDbTimestamp,
@@ -218,6 +219,30 @@ const readings = pgTable('readings', {
 await db.insert(readings).values({ id: 1, value: { tag: 'num', value: 42 } });
 ```
 
+### Variant
+
+Use `duckDbVariant()` when rows can have different shapes or a single list can contain several types. The default read type is `unknown`. Supply a TypeScript type when you know what the column contains.
+
+```typescript
+import { duckDbVariant } from '@duckdbfan/drizzle-duckdb';
+
+const events = pgTable('events', {
+  id: integer('id'),
+  payload: duckDbVariant<{ items: (number | string | bigint)[] }>('payload'),
+});
+
+await db.insert(events).values({
+  id: 1,
+  payload: { items: [3, 'pending', 9007199254740993n] },
+});
+```
+
+Strings stay strings, including `'null'` and `'{"key":1}'`. The builder binds numbers as `DOUBLE` and keeps `bigint` values exact within DuckDB's integer range. Arrays and plain objects can also contain booleans, dates, byte arrays and nulls. Use `insert()` for writes. The helper casts each member in SQL to preserve mixed types, and `appendRows()` cannot evaluate those expressions.
+
+Object keys must be nonempty, free of NUL bytes and unique regardless of case. The native reader loses fields named `__proto__`, so the builder rejects that key on write. For documents that need those keys, use `duckDbJson()`. For existing values, select `payload::JSON` and parse the text.
+
+Use `@duckdb/node-api` 1.5.3-r.2 or newer for native reads. On older 1.5 clients, project a supported type in SQL. DuckDB 1.4 has no `VARIANT` column type.
+
 ### Map
 
 For key-value pairs. Keys are `STRING` unless you pass `keyType`. Pass `mode: 'object'` to decode reads into a plain object instead of an array of `{ key, value }` entries:
@@ -252,7 +277,9 @@ const config = pgTable('config', {
 
 `valueType` and `keyType` accept any DuckDB type string. Common names autocomplete.
 
-Empty maps, and maps whose values include structs, `Buffer` values or empty lists, are sent as `map(...)` SQL literals typed from `valueType`. Other maps bind as native parameters.
+Values can be an object, a JavaScript `Map` or an array of `{ key, value }` entries, which is what a read returns by default.
+
+Empty maps, and maps whose values include structs or `Buffer` values, are sent as `map(...)` SQL literals typed from `valueType`. Other maps bind as native parameters.
 
 **Usage:**
 
@@ -327,13 +354,21 @@ const events = pgTable('events', {
 
 **Options for `duckDbTimestamp`:**
 
-| Option         | Values                                                                              | Default             | Description                      |
-| -------------- | ----------------------------------------------------------------------------------- | ------------------- | -------------------------------- |
-| `withTimezone` | `boolean`                                                                           | `false`             | Use `TIMESTAMPTZ`                |
-| `mode`         | `'date'`, `'string'`                                                                | `'date'`            | Return `Date` objects or strings |
-| `precision`    | `number`                                                                            | none                | Emit `TIMESTAMP(p)`              |
-| `duckDbType`   | `'TIMESTAMP'`, `'TIMESTAMPTZ'`, `'TIMESTAMP_S'`, `'TIMESTAMP_MS'`, `'TIMESTAMP_NS'` | from `withTimezone` | Pick a DuckDB storage variant    |
-| `bindMode`     | `'auto'`, `'bind'`, `'literal'`                                                     | `'auto'`            | How values are sent. See below   |
+| Option         | Values                                                                                                  | Default             | Description                      |
+| -------------- | ------------------------------------------------------------------------------------------------------- | ------------------- | -------------------------------- |
+| `withTimezone` | `boolean`                                                                                               | `false`             | Use `TIMESTAMPTZ`                |
+| `mode`         | `'date'`, `'string'`                                                                                    | `'date'`            | Return `Date` objects or strings |
+| `precision`    | `number`                                                                                                | none                | Emit `TIMESTAMP(p)`              |
+| `duckDbType`   | `'TIMESTAMP'`, `'TIMESTAMPTZ'`, `'TIMESTAMP_S'`, `'TIMESTAMP_MS'`, `'TIMESTAMP_NS'`, `'TIMESTAMPTZ_NS'` | from `withTimezone` | Pick a DuckDB storage variant    |
+| `bindMode`     | `'auto'`, `'bind'`, `'literal'`                                                                         | `'auto'`            | How values are sent. See below   |
+
+In the default `date` mode, the column's TypeScript type is `Date | string`, because a `Date` cannot hold `infinity` and DuckDB's text is returned for it. If a column has no infinite values, narrow it in the table definition:
+
+```typescript
+createdAt: duckDbTimestamp('created_at').$type<Date>(),
+```
+
+`duckDbDate()` takes a string or a `Date` and reads as DuckDB's date text, such as `'2024-01-15'`.
 
 `bindMode` controls how inserted values reach DuckDB:
 
@@ -341,7 +376,9 @@ const events = pgTable('events', {
 - `'bind'`: always bind a native timestamp parameter.
 - `'literal'`: always inline a SQL literal such as `TIMESTAMP '2024-01-15 10:30:00.000+00'`.
 
-`TIMESTAMP_S`, `TIMESTAMP_MS` and `TIMESTAMP_NS` columns always use literals.
+`TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` and `TIMESTAMPTZ_NS` columns always use literals.
+
+DuckDB 2.0 adds `TIMESTAMPTZ_NS`. Use `duckDbTimestamp('at', { duckDbType: 'TIMESTAMPTZ_NS', mode: 'string' })` for UTC text with up to nine fractional digits. Pass a string on insert to preserve sub-millisecond digits.
 
 Both paths read input strings the same way, whatever the session `TimeZone`:
 
@@ -357,7 +394,7 @@ Both paths read input strings the same way, whatever the session `TimeZone`:
 - `mode: 'date'` (default): returns JavaScript `Date` objects
 - `mode: 'string'`: returns strings in DuckDB's text format. Naive `TIMESTAMP` values have no offset, such as `'2024-01-15 10:30:00'`. `TIMESTAMPTZ` values are rendered in UTC with `+00`, such as `'2024-01-15 10:30:00+00'`. Trailing zeros in the fraction are dropped, so `'2024-01-15 10:30:00.5'` means half a second.
 
-String mode keeps microseconds, so a stored `10:30:00.123456` reads back as `'2024-01-15 10:30:00.123456'`. This applies to `duckDbTimestamp()` and to `timestamp({ mode: 'string' })` from `drizzle-orm/pg-core`, in selects and in relational queries. Date mode returns a JavaScript `Date`, which keeps milliseconds only. Raw `db.execute()` results also return `Date` values, so cast to `VARCHAR` in SQL when such a query needs full precision.
+String mode keeps microseconds for ordinary timestamps. Date mode returns a JavaScript `Date`, which keeps milliseconds only. Raw `db.execute()` returns top-level nanosecond timestamps as text. For ordinary timestamps it returns `Date` values, so cast to `VARCHAR` in SQL when you need full precision.
 
 **Usage:**
 

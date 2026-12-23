@@ -2,6 +2,7 @@ import {
   Column,
   SQL,
   StringChunk,
+  Subquery,
   getColumnTable,
   getTableName,
   is,
@@ -9,6 +10,7 @@ import {
   type AnyColumn,
   type DriverValueDecoder,
 } from 'drizzle-orm';
+import { isNoop } from 'drizzle-orm/sql/sql';
 import {
   PgCustomColumn,
   PgDate,
@@ -25,6 +27,7 @@ import {
   dateSubMillisecondMicros,
   intervalToString,
   timeFromMicros,
+  timeTzToString,
 } from '../time.ts';
 
 type SQLInternal<T = unknown> = SQL<T> & {
@@ -118,6 +121,14 @@ export function resolveFieldDecoder(
     return (field as SQLInternal).decoder;
   }
 
+  if (is(field, Subquery)) {
+    // A scalar subquery has one field, which decodes its value.
+    const [selected] = Object.values(field._.selectedFields);
+    return selected === undefined
+      ? passthroughDecoder
+      : resolveFieldDecoder(selected);
+  }
+
   const fieldSql = getFieldSql(field as SQLCarrier);
 
   // `sql\`${customColumn}\`.as('x')` without mapWith() still decodes with the
@@ -144,7 +155,7 @@ function fieldTableName(field: unknown): string | undefined {
 
 /**
  * The top-level keys of a joined selection whose object becomes null when
- * every column under it is null: those whose columns all come from one table
+ * every value under it is null: those whose columns all come from one table
  * that a left, right or full join can leave out. Unlike drizzle-orm's own
  * version, this one also sees columns wrapped by the driver's field aliases.
  */
@@ -155,7 +166,7 @@ export function resolveNullableObjectPaths(
   if (!joinsNotNullableMap) return undefined;
   const tableOf = new Map<string, string | false>();
   for (const { path, field } of columns) {
-    if (path.length !== 2) continue;
+    if (path.length < 2) continue;
     const tableName = fieldTableName(field);
     if (tableName === undefined) continue;
     const key = path[0]!;
@@ -353,7 +364,24 @@ export function normalizeTime(value: unknown): string | unknown {
   if (value instanceof Date) {
     return value.toISOString().split('T')[1]!.replace('Z', '');
   }
+  if (isTimeTzValue(value)) {
+    return timeTzToString(value.micros, value.offset);
+  }
   return value;
+}
+
+/** Nested TIMETZ values. Top-level ones already arrive as DuckDB's text. */
+function isTimeTzValue(
+  value: unknown
+): value is { micros: bigint; offset: number } {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    'offset' in value &&
+    'micros' in value &&
+    typeof value.micros === 'bigint' &&
+    typeof value.offset === 'number'
+  );
 }
 
 /**
@@ -400,6 +428,22 @@ function decodesInet(decoder: DriverValueDecoder<unknown, unknown>): boolean {
  * Drizzle's relational mapper can decode the normalized value itself.
  */
 function compileValueNormalizerOptional(
+  decoder: DriverValueDecoder<unknown, unknown>
+): ((value: unknown) => unknown) | undefined {
+  const normalize = compileItemNormalizer(decoder);
+  const dimensions = is(decoder, Column)
+    ? (decoder as Column & { dimensions?: number }).dimensions
+    : undefined;
+  if (!normalize || !dimensions) return normalize;
+  // The items of an array column need what a scalar column does.
+  const items = (value: unknown, depth: number): unknown =>
+    depth > 0 && Array.isArray(value)
+      ? value.map((item) => items(item, depth - 1))
+      : normalize(value);
+  return (value) => items(value, dimensions);
+}
+
+function compileItemNormalizer(
   decoder: DriverValueDecoder<unknown, unknown>
 ): ((value: unknown) => unknown) | undefined {
   const inet = decodesInet(decoder);
@@ -449,6 +493,9 @@ function decodeWith(
   const dimensions = is(decoder, Column)
     ? (decoder as Column & { dimensions?: number }).dimensions
     : undefined;
+  if (isNoop(decoder.mapFromDriverValue)) {
+    return codec ? (value) => codec(value, dimensions) : (value) => value;
+  }
   if (codec) {
     return (value) =>
       decoder.mapFromDriverValue(
@@ -616,37 +663,76 @@ function assignResultPath(
   assignOwnProperty(node, path[path.length - 1] as string, value);
 }
 
+type MapperPlanEntry = { path: string[]; map: (value: unknown) => unknown };
+
+/**
+ * Assign the values of a row to their nested paths. Joined selects nest one
+ * level, so the first column of each object is known up front and creates it.
+ * Deeper paths and `__proto__` keys take the general route.
+ */
+function compileNestedAssignment(
+  plan: readonly MapperPlanEntry[]
+): (result: ResultRow, row: unknown[]) => void {
+  if (
+    plan.some(({ path }) => path.length > 2 || path.includes('__proto__')) ||
+    plan.some(({ path }) => path.length === 0)
+  ) {
+    return (result, row) => {
+      for (let index = 0; index < plan.length; index += 1) {
+        const { path, map } = plan[index]!;
+        assignResultPath(result, path, map(row[index]));
+      }
+    };
+  }
+  const seen = new Set<string>();
+  const steps = plan.map(({ path: [key, leaf], map }) => {
+    const first = !seen.has(key!);
+    seen.add(key!);
+    return { key: key!, leaf, first, map };
+  });
+  return (result, row) => {
+    for (let index = 0; index < steps.length; index += 1) {
+      const { key, leaf, first, map } = steps[index]!;
+      const value = map(row[index]);
+      if (leaf === undefined) {
+        result[key] = value;
+      } else {
+        const node = first ? (result[key] = {}) : result[key];
+        (node as ResultRow)[leaf] = value;
+      }
+    }
+  };
+}
+
 /**
  * Resolve stable field metadata once, before mapping any result rows.
  * `nullableObjectPaths` lists the top-level keys that become null when every
- * column under them is null (see resolveNullableObjectPaths()).
+ * value under them is null (see resolveNullableObjectPaths()).
  */
 export function compileResultMapper<TResult>(
   columns: readonly SelectionFieldEntry[],
   nullableObjectPaths?: readonly string[],
   codecOf?: CodecLookup
 ): (row: unknown[]) => TResult {
-  const nullable = new Set(nullableObjectPaths ?? []);
+  // Positions of the values under each key that can become null.
+  const nullifyTargets = (nullableObjectPaths ?? []).map(
+    (key) =>
+      [
+        key,
+        columns.flatMap(({ path }, index) =>
+          path.length > 1 && path[0] === key ? [index] : []
+        ),
+      ] as const
+  );
   const plan = columns.map(({ path, field }) => {
     const decoder = resolveFieldDecoder(field);
     const codec = codecOf && is(decoder, Column) ? codecOf(decoder) : undefined;
-    const nullifies =
-      path.length === 2 &&
-      nullable.has(path[0]!) &&
-      fieldTableName(field) !== undefined;
     return {
       path: [...path],
       map: compileValueMapper(decoder, codec),
-      nullifies,
     };
   });
   const flat = plan.every(({ path }) => path.length === 1);
-  const nullifyTargets = [...nullable].map((key) => ({
-    key,
-    leaves: plan.flatMap((entry, index) =>
-      entry.nullifies && entry.path[0] === key ? [index] : []
-    ),
-  }));
 
   if (flat && nullifyTargets.length === 0) {
     const len = plan.length;
@@ -670,25 +756,19 @@ export function compileResultMapper<TResult>(
     };
   }
 
+  const assignRow = compileNestedAssignment(plan);
   return (row) => {
     const result: ResultRow = {};
-    const values = nullifyTargets.length ? new Array(plan.length) : undefined;
-    for (let index = 0; index < plan.length; index += 1) {
-      const { path, map } = plan[index]!;
-      const value = map(row[index]);
-      if (values) values[index] = value;
-      if (flat) assignOwnProperty(result, path[0]!, value);
-      else assignResultPath(result, path, value);
-    }
-    if (values) {
-      for (const { key, leaves } of nullifyTargets) {
-        if (
-          leaves.length > 0 &&
-          leaves.every((index) => values[index] === null)
-        ) {
-          assignOwnProperty(result, key, null);
+    assignRow(result, row);
+    for (const [key, leaves] of nullifyTargets) {
+      let allNull = true;
+      for (const leaf of leaves) {
+        if (row[leaf] !== null) {
+          allNull = false;
+          break;
         }
       }
+      if (allNull) assignOwnProperty(result, key, null);
     }
     return result as TResult;
   };

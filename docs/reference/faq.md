@@ -44,7 +44,7 @@ Yes! Connect using the `md:` URL prefix:
 
 ```typescript
 const instance = await DuckDBInstance.create('md:', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
+  motherduck_token: process.env.MOTHERDUCK_TOKEN!,
 });
 ```
 
@@ -188,10 +188,8 @@ for (const name of ['Alice', 'Bob', 'Carol']) {
 Stream the result in chunks with `db.executeBatches()`:
 
 ```typescript
-for await (const chunk of db.executeBatches(
-  sql`select * from ${users} order by ${users.id}`,
-  { rowsPerChunk: 10_000 }
-)) {
+const query = db.select().from(users).orderBy(users.id);
+for await (const chunk of db.executeBatches(query, { rowsPerChunk: 10_000 })) {
   await processBatch(chunk);
 }
 ```

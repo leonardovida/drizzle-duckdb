@@ -26,6 +26,8 @@ await db
   .from(orders);
 ```
 
+Without rows, or when every value is `NULL`, `sumN()`, `avgN()` and `sumDistinctN()` return `null` at runtime, as SQL does, although their type is `number`. Use ``sql<number>`coalesce(${sumN(orders.total)}, 0)`.mapWith(Number)`` when a query can match no rows.
+
 ## Percentiles and median
 
 ```typescript
@@ -82,6 +84,26 @@ await db
 ```
 
 `anyValue()` decodes its result the way its argument decodes. A column keeps its mode, so `anyValue()` of a `numeric()` column returns the exact string and `anyValue()` of a string-mode timestamp returns a string. An aliased field can be passed. Its alias is left out of the SQL, and the selection key names the result.
+
+## Read Parquet, CSV, JSON and Avro files
+
+`readParquet()`, `readCsv()`, `readJson()` and `readAvro()` return a table source for a `sql` template. They work on local DuckDB and on MotherDuck:
+
+```typescript
+import { readCsv, readParquet } from '@duckdbfan/drizzle-duckdb';
+
+const events = await db.execute(sql`
+  select * from ${readParquet('./events/*.parquet')}
+`);
+
+const prices = await db.execute(sql`
+  select * from ${readCsv('./prices.csv', { named: { delim: ';' } })}
+`);
+```
+
+Pass a path, a glob or a list of paths. Paths and the values in `named` are sent as parameters. Option names are DuckDB's own, such as `union_by_name` for Parquet. To place a scan locally or remotely on MotherDuck, see [scan execution overrides](#motherduck-scan-execution-overrides).
+
+The functions are also exported as `motherDuckReadParquet`, `motherDuckReadCsvAuto`, `motherDuckReadJsonAuto` and `motherDuckReadAvro`.
 
 ## MotherDuck Lance search
 
@@ -150,6 +172,8 @@ await db.execute(sql`
 `);
 ```
 
+`motherDuckReadAvro(path, options)` accepts one path or a list of paths. For example, `motherDuckReadAvro(['s3://bucket/a.avro', 's3://bucket/b.avro'], { mdRun: 'remote' })` binds both files as one argument to `read_avro`. Parameter names are case insensitive. Passing the same parameter twice, including `mdRun` together with `named.md_run`, throws before execution.
+
 For other supported scan functions, use `motherDuckTableFunction`:
 
 ```typescript
@@ -163,21 +187,28 @@ await db.execute(sql`
 `);
 ```
 
-With a DuckDB 2.0.1 client, MotherDuck also runs these functions on the
-server: the single-file readers `read_single_parquet_file`,
-`read_single_csv_file`, `read_single_json_file` and `read_single_avro_file`,
-`parquet_page_index`, and the Iceberg metadata functions `iceberg_manifests`,
-`iceberg_schemas`, `iceberg_partition_specs`, `iceberg_history`, `iceberg_refs`,
-`iceberg_files`, `iceberg_partitions` and `iceberg_scan_plan`. DuckDB 1.x has
-none of them. The Iceberg functions take the name of a table in an Iceberg
-catalog attached through MotherDuck:
+With a DuckDB 2.0.1 client, MotherDuck also overloads `parquet_page_index`,
+`read_single_parquet_file`, `read_single_csv_file`, `read_single_json_file`,
+`read_single_avro_file` and the Iceberg metadata functions `iceberg_manifests`,
+`iceberg_schemas`, `iceberg_partition_specs`, `iceberg_history`,
+`iceberg_refs`, `iceberg_files`, `iceberg_partitions` and `iceberg_scan_plan`.
+The Iceberg functions take a table of a MotherDuck-attached Iceberg catalog.
+`iceberg_scan_plan` accepts `row_filter` and `produce_sequence_number`:
 
 ```typescript
-const files = await db.execute(sql`
-  select file_path, record_count
-  from ${motherDuckTableFunction('iceberg_files', ['my_catalog.main.events'])}
+const plan = await db.execute(sql`
+  select *
+  from ${motherDuckTableFunction('iceberg_scan_plan', ['lake.main.events'], {
+    named: { row_filter: 'id > 100' },
+    mdRun: 'remote',
+  })}
 `);
 ```
+
+The Iceberg table and schema property functions (`iceberg_table_properties`,
+`set_iceberg_table_properties`, `remove_iceberg_table_properties`, the matching
+`*_schema_properties` functions and `iceberg_load_table_response`) are allowed
+as well.
 
 `ducklake_table_changes` returns the rows inserted, deleted and updated in a
 DuckLake table between two snapshots. Each row carries `snapshot_id`,
@@ -288,6 +319,49 @@ behind `SHOW GRANTS ON DIVE`, and casts the ID to `UUID`. Rows match
 `organization`) and `privilege` (`read`). `grantee_name` is `NULL` when the
 caller may read the Dive but not manage its grants.
 
+## MotherDuck Guide table functions
+
+Find Guides that refer to a database, schema, table, column, view or macro. A topic filter includes subtopics.
+
+```typescript
+import {
+  mdGetGuide,
+  mdListGuideGrantees,
+  mdListGuides,
+  mdListGuideVersions,
+  type MotherDuckGuideSummaryRow,
+} from '@duckdbfan/drizzle-duckdb';
+
+const [guide] = await db.execute<MotherDuckGuideSummaryRow>(sql`
+  select * from ${mdListGuides({
+    topic: 'sales',
+    reference: {
+      type: 'catalog',
+      url: 'md:sales',
+      schema: 'main',
+      table: 'orders',
+    },
+    limit: 10,
+  })}
+  order by updated_at desc
+`);
+if (guide) {
+  const [detail] = await db.execute(sql`select * from ${mdGetGuide(guide.id)}`);
+  const versions = await db.execute(
+    sql`select * from ${mdListGuideVersions(guide.id)}`
+  );
+  const grants = await db.execute(
+    sql`select * from ${mdListGuideGrantees(guide.id)}`
+  );
+}
+```
+
+For a Dive, Flight or Guide reference, pass `{ type: 'dive', uuid: diveId }`, changing the type to `'flight'` or `'guide'` as needed. Both list helpers accept `limit` and `offset`.
+
+`mdGetGuide(id, version?)` returns the content and references for the requested version, defaulting to the latest. In `MotherDuckGuideDetailRow`, `version` identifies that content and `current_version` identifies the latest version. History rows use `MotherDuckGuideVersionRow`.
+
+The summary's `access` field alone cannot tell you which users and roles can read the Guide. `mdListGuideGrantees(id)` returns `MotherDuckGuideGranteeRow` rows with `grantee_name`, `grantee_type` and `privilege`, like [SHOW GRANTS ON GUIDE](https://motherduck.com/docs/key-tasks/guides/#choose-who-can-open-a-guide).
+
 ## MotherDuck Flight table functions
 
 Use the Flight helper functions when creating, listing, updating, running, or
@@ -353,7 +427,8 @@ verb-style Flight helper that replaces each one.
 `started_by_id` and `started_by_name`, which are `NULL` for scheduled runs.
 `mdGetFlightLogs()` returns line-oriented logs and accepts `limit`, `offset`,
 and `order: 'asc' | 'desc'` for pagination from either end of the log.
-For optional Flight fields, `undefined` omits the named parameter and `null`
+For optional fields on `mdCreateFlight()` and `mdUpdateFlight()`, `undefined`
+omits the named parameter and `null`
 emits an explicit SQL `NULL`. MotherDuck treats explicit `NULL` values as clear
 or empty values for nullable Flight options such as `requirementsTxt`, `config`,
 and `flightSecretNames`. An empty `config: {}` is sent as a typed empty map and
@@ -374,6 +449,67 @@ access alone, `mdGetFlightRun()` reads the runs you started and reports other
 runs as not found. `mdListFlightRuns()` refuses callers who are neither the
 owner nor an organization admin, and `mdGetFlightLogs()` stays limited to them.
 
+### Sync a Flight from GitHub
+
+Use the current MotherDuck extension for DuckDB 2.0.1. Call
+`mdListGitHubInstallations()` to find repositories the organization's GitHub
+App can read. Each `MotherDuckGitHubInstallationRow` includes a bigint
+`installation_id` and a list of repositories with `repo_full_name` and
+`default_branch`.
+
+The following example creates a Flight and reads its source commit. Replace
+the repository and folder with one you trust. MotherDuck can post a GitHub
+check when it syncs a Flight.
+
+```typescript
+import { sql } from 'drizzle-orm';
+import {
+  mdCreateFlightFromGitHub,
+  mdUpdateFlightFromGitHub,
+  type MotherDuckFlightGitHubSyncRow,
+} from '@duckdbfan/drizzle-duckdb';
+
+const [created] = await db.execute<MotherDuckFlightGitHubSyncRow>(sql`
+  select * from ${mdCreateFlightFromGitHub({
+    github: 'acme/data@main:flights/daily',
+    name: 'daily-load',
+  })}
+`);
+console.log(created.github.commit_sha, created.check_run_url);
+
+// Run this later to pull changes from the same folder.
+const refresh = mdUpdateFlightFromGitHub({ flightId: created.flight_id });
+await db.execute(sql`select * from ${refresh}`);
+```
+
+- `github` takes `owner/repo[@ref][:path]`. The defaults are the repository's default branch and root folder. On update, omitting `github` or passing `null` reuses the most recent GitHub source. Pass a source when updating an inline Flight from GitHub for the first time.
+- Each call syncs the source once. On update, a missing `requirements.txt` or `chart.mmd` clears the corresponding dependencies or chart.
+- Both settings flags default to false. Set `includeConfig: true` to apply configuration, secret names, access token name, runtime limit and instance size from `flight.metadata.json`. **On update, this clears configuration and secret names omitted from the file.** Set `includeSchedule: true` to apply its `schedule_cron`. An empty string clears the schedule.
+- On create, the name defaults to the metadata name or folder name. On update, omitting `name` or passing `null` keeps the current name. An empty name is invalid.
+- Both calls return a Flight summary with `github` and a nullable `check_run_url`. An unchanged sync can keep the same version. Both `mdListFlightVersions()` and `mdGetFlightVersion()` expose `origin.github` with the repository, path, ref, commit SHA, optional commit subject and tree SHA. A version created directly has a null `origin`. Older extensions omit the column.
+
+### Query Flight usage
+
+`mdFlightUsage()` returns the same rows as `md_information_schema.flight_usage`.
+It requires the current MotherDuck extension for DuckDB 2.0.1 and permission
+to read query history. Each `MotherDuckFlightUsageRow` represents one reported
+successful run. Join on `run_id` to look up a run in `mdListFlightRuns(flightId)`.
+Use run history to find failures.
+
+```typescript
+import { mdFlightUsage } from '@duckdbfan/drizzle-duckdb';
+import { sql } from 'drizzle-orm';
+
+const hours = await db.execute(sql`
+  select flight_id, flight_size, trigger_type,
+         count(*) as runs, sum(flight_hours) as hours
+  from ${mdFlightUsage()}
+  where start_time >= now() - interval '7 days'
+  group by flight_id, flight_size, trigger_type
+  order by hours desc
+`);
+```
+
 ### Flight charts and grants
 
 `mdCreateFlight()` and `mdUpdateFlight()` accept `metadata: { chart }`, for
@@ -387,7 +523,7 @@ must be provided".
 any other key. `mdGetFlightVersion()` returns the version's chart in a
 `metadata` MAP column. `db.execute` returns MAP values as key and value
 entries, so select `metadata['chart']` to read it as a string.
-`mdListFlightVersions()` does not return `metadata`.
+Use `MotherDuckFlightVersionSummaryRow` for `mdListFlightVersions()`. Only `mdGetFlightVersion()` returns the full `MotherDuckFlightVersionRow` with `source_code`, `requirements_txt` and, on current clients, `metadata`. The native client returns `config` as an array of key and value entries too.
 
 ```typescript
 import {
@@ -504,7 +640,7 @@ import { olap, sumN } from '@duckdbfan/drizzle-duckdb';
 
 const query = olap(db)
   .from(orders)
-  .groupBy([orders.region])
+  .groupBy({ region: orders.region })
   .selectNonAggregates(
     { sampleCustomer: orders.customerId },
     { anyValue: true }
@@ -516,4 +652,25 @@ const query = olap(db)
   .orderBy(orders.region);
 
 const rows = await query.run();
+// { region: string; sampleCustomer: ...; units: number; revenue: number }[]
 ```
+
+`groupBy()` takes named keys or an array:
+
+| Form                                 | Result key      | Row type |
+| ------------------------------------ | --------------- | -------- |
+| `groupBy({ region: orders.region })` | `region`        | Inferred |
+| `groupBy([orders.region])`           | `orders.region` | `any`    |
+
+Group keys can be expressions, with or without parameters. The query groups by their position in the select list, so an alias can also be the name of a column:
+
+```typescript
+const month = sql<Date>`date_trunc(${'month'}, ${orders.createdAt})`;
+await olap(db)
+  .from(orders)
+  .groupBy({ month })
+  .measures({ revenue: sumN(orders.total) })
+  .run();
+```
+
+Call `build()` instead of `run()` to get the select query and add `.limit()` or `.having()`. The class behind `olap()` is exported as `OlapBuilder`.

@@ -1,4 +1,4 @@
-import { DuckDBInstance } from '@duckdb/node-api';
+import { DuckDBInstance, version as duckDbVersion } from '@duckdb/node-api';
 import { sql } from 'drizzle-orm';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,7 +12,6 @@ import {
 } from '../src/ducklake.ts';
 import { motherDuckTableFunction } from '../src/motherduck.ts';
 import { createDuckDBConnectionPool } from '../src/pool.ts';
-import { duckDbVersionParts } from './utils.ts';
 
 async function canLoadDuckLake(): Promise<boolean> {
   const instance = await DuckDBInstance.create(':memory:');
@@ -35,6 +34,7 @@ async function canLoadDuckLake(): Promise<boolean> {
 }
 
 const ducklakeAvailable = await canLoadDuckLake();
+const duckDbMajor = Number(duckDbVersion().replace(/^v/, '').split('.')[0]);
 if (!ducklakeAvailable && process.env.REQUIRE_DUCKLAKE === '1') {
   throw new Error(
     'DuckLake extension is required for this integration run but could not be installed or loaded'
@@ -268,8 +268,8 @@ describe.skipIf(!ducklakeAvailable)('DuckLake attach integration', () => {
   });
 
   // The DuckLake extension for DuckDB 1.5.6 rejects newer_than and
-  // older_than. The one for DuckDB 2.0 accepts them.
-  test.skipIf(duckDbVersionParts()[0] < 2)(
+  // older_than. The one for DuckDB 2.0.1 accepts them.
+  test.skipIf(duckDbMajor < 2)(
     'duckLakeMergeAdjacentFiles limits the merge to a time window',
     async () => {
       const db = await drizzle(':memory:', {
@@ -294,8 +294,8 @@ describe.skipIf(!ducklakeAvailable)('DuckLake attach integration', () => {
           );
           return files;
         };
-
         const day = 24 * 60 * 60 * 1000;
+
         await db.execute(
           sql`select * from ${duckLakeMergeAdjacentFiles('lake', {
             table: 'events',

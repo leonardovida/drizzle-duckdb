@@ -3,6 +3,7 @@ import type { AnyRelations, EmptyRelations } from 'drizzle-orm/relations';
 import type { RowData } from './client.ts';
 import type { DuckDBDatabase } from './driver.ts';
 import { splitTopLevel } from './sql/split-top-level.ts';
+import { textParam } from './sql/text-param.ts';
 
 export { splitTopLevel } from './sql/split-top-level.ts';
 
@@ -56,6 +57,8 @@ const SIMPLE_TYPE_NAMES = new Set([
   'STRING',
   'UUID',
   'JSON',
+  'VARIANT',
+  'TIMESTAMPTZ_NS',
   'INET',
   'INTERVAL',
   'BLOB',
@@ -283,7 +286,7 @@ const SKIPPED_CATALOGS = ['system', 'temp'];
 
 function buildDatabaseFilter(columnName: string, database: string | null): SQL {
   if (database) {
-    return sql`${sql.raw(columnName)} = ${database}`;
+    return sql`${sql.raw(columnName)} = ${textParam(database)}`;
   }
   return sql`${sql.raw(columnName)} NOT IN (${sql.join(
     SKIPPED_CATALOGS.map((name) => sql`${name}`),
@@ -296,7 +299,7 @@ function buildSchemaFilter(columnName: string, schemas: string[]): SQL {
     return sql`1 = 0`;
   }
 
-  const schemaFragments = schemas.map((schema) => sql`${schema}`);
+  const schemaFragments = schemas.map((schema) => sql`${textParam(schema)}`);
   return sql`${sql.raw(columnName)} IN (${sql.join(
     schemaFragments,
     sql.raw(', ')
@@ -640,10 +643,6 @@ function emitSchema(
   if (!catalog.length) {
     return '/* No tables matched the introspection filters. */\nexport {};\n';
   }
-  for (const schema of uniqueSchemas(catalog)) {
-    imports.pgCore.add(schemaFactory(schema).importName);
-  }
-
   const sorted = [...catalog].sort(
     (a, b) =>
       a.schema.localeCompare(b.schema) ||
@@ -654,7 +653,14 @@ function emitSchema(
   // Columns and constraints decide the imports, and imported names must be
   // known before table and schema variables are allocated.
   const plans = new Map<string, TablePlan>();
+  const bySchema = new Map<string, TablePlan[]>();
   for (const table of sorted) {
+    let group = bySchema.get(table.schema);
+    if (!group) {
+      group = [];
+      bySchema.set(table.schema, group);
+      imports.pgCore.add(schemaFactory(table.schema).importName);
+    }
     const columnProperties = buildColumnProperties(table.columns);
     const columnLines = table.columns.map(
       (column) =>
@@ -668,12 +674,14 @@ function emitSchema(
     for (const constraint of constraints) {
       imports.pgCore.add(CONSTRAINT_HELPERS[constraint.type]!);
     }
-    plans.set(tableKeyOf(table), {
+    const plan = {
       table,
       columnProperties,
       columnLines,
       constraints,
-    });
+    };
+    plans.set(tableKeyOf(table), plan);
+    group.push(plan);
   }
 
   const importedNames = new Set([
@@ -681,7 +689,10 @@ function emitSchema(
     ...imports.pgCore,
     ...imports.local,
   ]);
-  const schemaIdentifiers = buildSchemaIdentifiers(sorted, importedNames);
+  const schemaIdentifiers = buildSchemaIdentifiers(
+    bySchema.keys(),
+    importedNames
+  );
   const tableIdentifiers = buildTableIdentifiers(
     sorted,
     importedNames,
@@ -702,16 +713,16 @@ function emitSchema(
     );
   }
 
-  for (const schema of uniqueSchemas(sorted)) {
+  for (const [schema, group] of bySchema) {
     const schemaVar = schemaIdentifiers.get(schema)!;
+    const factory = schemaFactory(schema);
     lines.push(
-      `export const ${schemaVar} = ${schemaFactory(schema).call}(${JSON.stringify(schema)}${schemaFactory(schema).extraArgs});`,
+      `export const ${schemaVar} = ${factory.call}(${JSON.stringify(schema)}${factory.extraArgs});`,
       ''
     );
 
-    const tables = sorted.filter((table) => table.schema === schema);
-    for (const table of tables) {
-      const plan = plans.get(tableKeyOf(table))!;
+    for (const plan of group) {
+      const { table } = plan;
       if (isOtherDatabase(table)) {
         lines.push(
           `/* database: ${commentText(JSON.stringify(table.database))} */`
@@ -977,13 +988,13 @@ function memberAccess(object: string, property: string): string {
 }
 
 function buildSchemaIdentifiers(
-  tables: IntrospectedTable[],
+  schemas: Iterable<string>,
   reserved: ReadonlySet<string>
 ): Map<string, string> {
   const identifiers = new Map<string, string>();
   const used = new Set(reserved);
 
-  for (const schema of uniqueSchemas(tables)) {
+  for (const schema of schemas) {
     identifiers.set(
       schema,
       allocateIdentifier(toSchemaIdentifier(schema), used)
@@ -1250,9 +1261,15 @@ const NUMBER_DEFAULTS: readonly DefaultLiteral[] = ['number'];
 const STRING_DEFAULTS: readonly DefaultLiteral[] = ['string'];
 
 export function normalizeTypeLiteral(raw: string): string {
-  const trimmed = raw.trim().replace(/\s+/g, ' ');
+  // Spaces inside quotes belong to a field name or an ENUM value.
+  const trimmed = raw
+    .trim()
+    .replace(
+      /("(?:[^"]|"")*"|'(?:[^']|'')*')|\s+/g,
+      (_, quoted?: string) => quoted ?? ' '
+    );
 
-  const arrayMatch = /^(.*?)(\[(?:\d+)?\])$/.exec(trimmed);
+  const arrayMatch = /^(.*?)(\[(?:\d+)?\])$/s.exec(trimmed);
   if (arrayMatch) {
     const [, base, suffix] = arrayMatch;
     return `${normalizeTypeLiteral(base ?? '')}${suffix ?? ''}`;
@@ -1277,7 +1294,7 @@ export function normalizeTypeLiteral(raw: string): string {
 // DuckDB permits null list elements, struct fields and map values.
 function nestedValueType(raw: string): string {
   const type = normalizeTypeLiteral(raw);
-  const array = /^(.*)\[\d*\]$/.exec(type);
+  const array = /^(.*)\[\d*\]$/s.exec(type);
   if (array) return `Array<${nestedValueType(array[1]!)} | null>`;
   if (type.startsWith('STRUCT')) {
     const fields = parseStructFields(
@@ -1397,7 +1414,7 @@ function mapDuckDbType(
     };
   }
 
-  const arrayMatch = /^(.*)\[(\d+)\]$/.exec(upper);
+  const arrayMatch = /^(.*)\[(\d+)\]$/s.exec(upper);
   if (arrayMatch) {
     imports.local.add('duckDbArray');
     const [, base, length] = arrayMatch;
@@ -1408,7 +1425,7 @@ function mapDuckDbType(
     };
   }
 
-  const listMatch = /^(.*)\[\]$/.exec(upper);
+  const listMatch = /^(.*)\[\]$/s.exec(upper);
   if (listMatch) {
     imports.local.add('duckDbList');
     const [, base] = listMatch;
@@ -1455,6 +1472,11 @@ function mapDuckDbType(
       builder: `uuid(${columnName(column.name)})`,
       defaultLiterals: STRING_DEFAULTS,
     };
+  }
+
+  if (upper === 'VARIANT') {
+    imports.local.add('duckDbVariant');
+    return { builder: `duckDbVariant(${columnName(column.name)})` };
   }
 
   if (upper === 'JSON') {
@@ -1570,6 +1592,7 @@ function mapDuckDbType(
   }
 
   if (
+    upper === 'TIMESTAMPTZ_NS' ||
     upper === 'TIMESTAMP_NS' ||
     upper === 'TIMESTAMP_MS' ||
     upper === 'TIMESTAMP_S'
@@ -1578,7 +1601,7 @@ function mapDuckDbType(
     return {
       builder: `duckDbTimestamp(${columnName(
         column.name
-      )}, { duckDbType: ${JSON.stringify(upper)} })`,
+      )}, { duckDbType: ${JSON.stringify(upper)}${upper === 'TIMESTAMPTZ_NS' ? ', mode: "string"' : ''} })`,
       defaultLiterals: STRING_DEFAULTS,
     };
   }
@@ -1648,7 +1671,7 @@ function mapDuckDbType(
 
   // Fallback: keep as text to avoid runtime failures, with a comment naming
   // the original type. DuckDB returns these values as buffers, bigints,
-  // numbers or objects (BIT, BIGNUM, VARIANT, GEOMETRY), so the value type is
+  // numbers or objects (BIT, BIGNUM, GEOMETRY), so the value type is
   // unknown rather than string.
   imports.pgCore.add('text');
   return {
@@ -1685,8 +1708,8 @@ export function parseStructFields(
     const trimmed = part.trim();
     if (!trimmed) continue;
     const match =
-      /^"((?:[^"]|"")+)"\s+(.*)$/i.exec(trimmed) ??
-      /^([^\s"]+)\s+(.*)$/i.exec(trimmed);
+      /^"((?:[^"]|"")+)"\s+(.*)$/s.exec(trimmed) ??
+      /^([^\s"]+)\s+(.*)$/s.exec(trimmed);
     if (!match) {
       continue;
     }
@@ -1776,18 +1799,6 @@ function columnName(name: string): string {
 function capitalize(value: string): string {
   if (!value) return value;
   return value[0]!.toUpperCase() + value.slice(1);
-}
-
-function uniqueSchemas(tables: IntrospectedTable[]): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const table of tables) {
-    if (!seen.has(table.schema)) {
-      seen.add(table.schema);
-      result.push(table.schema);
-    }
-  }
-  return result;
 }
 
 function renderImports(imports: ImportBuckets, importBasePath: string): string {

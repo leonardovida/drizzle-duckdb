@@ -21,11 +21,11 @@
  * - Early exit when no transformation is required
  */
 
-import nodeSqlParser from 'node-sql-parser';
-const { Parser } = nodeSqlParser;
-import type { AST } from 'node-sql-parser';
+import { createRequire } from 'node:module';
+import type { AST, Parser } from 'node-sql-parser';
 
 import {
+  commentEnd,
   dollarTagAt,
   isEscapeStringAt,
   rewriteArrayBoundsText,
@@ -35,7 +35,18 @@ import { qualifyJoinColumns } from './visitors/column-qualifier.ts';
 import { rewriteGenerateSeriesAliases } from './visitors/generate-series-alias.ts';
 import { hoistUnionWith } from './visitors/union-with-hoister.ts';
 
-const parser = new Parser();
+// sqlToQuery is synchronous. Load the PostgreSQL grammar only for the first
+// structural rewrite. Normal queries and first-dimension bounds skip it.
+let parser: Parser | undefined;
+function getParser(): Parser {
+  if (!parser) {
+    const require = createRequire(import.meta.url);
+    const grammar =
+      require('node-sql-parser/build/postgresql.js') as typeof import('node-sql-parser');
+    parser = new grammar.Parser();
+  }
+  return parser;
+}
 
 export type TransformResult = {
   sql: string;
@@ -48,19 +59,27 @@ const CACHE_SIZE = 500;
 // Larger statements are transformed but not kept, so the cache cannot hold
 // hundreds of multi-megabyte strings.
 const MAX_CACHED_QUERY_LENGTH = 64 * 1024;
-const transformCache = new Map<string, TransformResult>();
-const conservativeTransformCache = new Map<string, TransformResult>();
+class TransformCache extends Map<string, TransformResult> {
+  newest?: string;
+
+  override clear(): void {
+    this.newest = undefined;
+    super.clear();
+  }
+}
+const transformCache = new TransformCache();
+const conservativeTransformCache = new TransformCache();
 
 function getCachedOrTransform(
   query: string,
   transform: () => TransformResult,
-  cache = transformCache
+  cache: TransformCache
 ): TransformResult {
   const cached = cache.get(query);
   if (cached) {
-    // Move to end for LRU behavior
     cache.delete(query);
     cache.set(query, cached);
+    cache.newest = query;
     return cached;
   }
 
@@ -76,13 +95,14 @@ function getCachedOrTransform(
     }
   }
   cache.set(query, result);
+  cache.newest = query;
 
   return result;
 }
 
 const DEBUG_ENV = 'DRIZZLE_DUCKDB_DEBUG_AST';
 
-const ARRAY_BOUNDS_PATTERN = /\barray_(?:lower|upper)\s*\(/i;
+const ARRAY_BOUNDS_PATTERN = /\barray_(?:lower|upper)\s*(?:\(|\/\*|--)/i;
 const JOIN_PATTERN = /\bjoin\b/i;
 const UNION_PATTERN = /\bunion\b/i;
 const WITH_PATTERN = /\bwith\b/i;
@@ -156,15 +176,11 @@ function scanSqlTokens(query: string): SqlTokens | undefined {
       const text = query.slice(index + 1, end);
       (char === "'" ? tokens.strings : tokens.identifiers).push(text);
       index = end + 1;
-    } else if (char === '-' && query[index + 1] === '-') {
+    } else if (query.startsWith('--', index) || query.startsWith('/*', index)) {
       tokens.comments += 1;
-      const end = query.indexOf('\n', index);
-      index = end === -1 ? query.length : end + 1;
-    } else if (char === '/' && query[index + 1] === '*') {
-      tokens.comments += 1;
-      const end = query.indexOf('*/', index + 2);
-      if (end === -1) return undefined;
-      index = end + 2;
+      const end = commentEnd(query, index);
+      if (end < 0) return undefined;
+      index = end;
     } else if (char === '$') {
       PARAM_STICKY.lastIndex = index;
       const param = PARAM_STICKY.exec(query);
@@ -320,6 +336,13 @@ export function transformSQL(
   query: string,
   options: { qualifyJoinColumns?: boolean } = {}
 ): TransformResult {
+  const cache =
+    options.qualifyJoinColumns === false
+      ? conservativeTransformCache
+      : transformCache;
+  // The newest entry already has the right LRU position. Repeated queries
+  // can skip every pattern scan, including those over long SQL strings.
+  if (cache.newest === query) return cache.get(query)!;
   const needsArrayTransform = ARRAY_BOUNDS_PATTERN.test(query);
   const needsJoinTransform =
     options.qualifyJoinColumns !== false &&
@@ -352,6 +375,20 @@ export function transformSQL(
   return getCachedOrTransform(
     query,
     () => {
+      // When bounds are the only rewrite, preserve the surrounding SQL
+      // byte-for-byte. Keep the AST for other dimension spellings (e.g. 01)
+      // and statements that also need structural rewrites.
+      if (
+        needsArrayTransform &&
+        !needsJoinTransform &&
+        !needsUnionTransform &&
+        !needsGenerateSeriesTransform
+      ) {
+        const rewritten = rewriteArrayBoundsText(query);
+        if (rewritten !== query && !ARRAY_BOUNDS_PATTERN.test(rewritten)) {
+          return { sql: rewritten, transformed: true };
+        }
+      }
       const result = transformWithAst(query, {
         needsArrayTransform,
         needsJoinTransform,
@@ -360,9 +397,7 @@ export function transformSQL(
       });
       return needsArrayTransform ? rewriteRemainingArrayBounds(result) : result;
     },
-    options.qualifyJoinColumns === false
-      ? conservativeTransformCache
-      : transformCache
+    cache
   );
 }
 
@@ -391,6 +426,7 @@ function transformWithAst(
     needsGenerateSeriesTransform: boolean;
   }
 ): TransformResult {
+  const parser = getParser();
   try {
     const ast = parser.astify(query, { database: 'PostgreSQL' });
 

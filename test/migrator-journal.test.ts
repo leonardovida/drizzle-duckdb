@@ -127,6 +127,25 @@ describe('migrations that are not newer than the last applied one', () => {
       sql`select table_name from information_schema.tables where table_name like 'order_%' order by table_name`
     );
 
+  test('a failing statement is named and nothing is applied', () =>
+    withFolder(async (db, folder) => {
+      writeMigrationFolders(folder, [
+        {
+          tag: 'init',
+          when: second,
+          sql: 'create table order_init (id integer);--> statement-breakpoint\ncreate table order_init (id integer);',
+        },
+      ]);
+      const error = await migrate(db, { migrationsFolder: folder }).catch(
+        (error: Error) => error
+      );
+      expect((error as Error).message).toMatch(
+        /^Migration "20240101000000_init" failed at statement 2 of 2: Catalog Error/
+      );
+      expect((error as Error).cause).toBeInstanceOf(Error);
+      expect(await tables(db)).toEqual([]);
+    }));
+
   test('a migration added later in the same second throws', () =>
     withFolder(async (db, folder) => {
       writeMigrationFolders(folder, [

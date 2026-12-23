@@ -1,8 +1,45 @@
 import { expect, test } from 'vitest';
+import { sql } from 'drizzle-orm';
+import { drizzle } from '../src/index.ts';
 import {
   rewriteArrayBoundsText,
   skipQuotedOrComment,
 } from '../src/sql/array-bounds-text.ts';
+
+test('comments are whitespace around array bounds and cannot hide the closing SQL', async () => {
+  const db = await drizzle(':memory:', { pool: false });
+  try {
+    for (const expression of [
+      "/* outer /* nested */ it's a comment */ array_upper([10,20], 1)",
+      'array_upper([10,20] -- trailing comment\n, 1)',
+      'array_upper /* note */ ([10,20], /* first */ 1 /* dimension */)',
+      '-- comment\rarray_upper([10,20], 1)',
+      '4-array_upper([10,20],1--dimension\n)',
+    ]) {
+      expect(
+        await db.execute(sql.raw('select ' + expression + ' as n'))
+      ).toEqual([{ n: 2n }]);
+    }
+    expect(
+      await db.execute(sql`select array_lower([1], -- first
+      1) as n`)
+    ).toEqual([{ n: 1 }]);
+  } finally {
+    await db.close();
+  }
+});
+
+test('preserves nested comments, qualified calls, dollar strings and other dimensions', () => {
+  const tag = '$' + 'a'.repeat(80) + '$';
+  for (const query of [
+    'select /* /* array_upper(x,1) */ array_upper(y,1) */ 23',
+    'select custom . /* scalar */ array_lower(x, 1)',
+    'select array_upper(x, 1 /* dimension */ + 1)',
+    'select array_upper(x, /* missing end 1)',
+    `select ${tag}array_upper(x,1)${tag}`,
+  ])
+    expect(rewriteArrayBoundsText(query)).toBe(query);
+});
 
 test('rewrites first-dimension bounds and keeps every other character', () => {
   expect(

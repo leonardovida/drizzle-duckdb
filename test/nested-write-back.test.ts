@@ -1,0 +1,105 @@
+import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
+import { sql } from 'drizzle-orm';
+import { pgTable } from 'drizzle-orm/pg-core';
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import {
+  drizzle,
+  duckDbArray,
+  duckDbList,
+  duckDbMap,
+  duckDbStruct,
+} from '../src/index.ts';
+import { normalizeTypeLiteral, parseStructFields } from '../src/introspect.ts';
+
+let instance: DuckDBInstance;
+let connection: DuckDBConnection;
+let db: ReturnType<typeof drizzle>;
+
+beforeEach(async () => {
+  instance = await DuckDBInstance.create(':memory:');
+  connection = await instance.connect();
+  db = drizzle(connection);
+});
+afterEach(() => {
+  connection.closeSync();
+  instance.closeSync();
+});
+
+describe('values read from nested columns can be written back', () => {
+  test.each([
+    ['TIME list', duckDbList('x', 'TIME'), `[time '10:00:00.5', null]`],
+    ['TIME array', duckDbArray('x', 'TIME', 1), `[time '10:00:00']`],
+    ['INTERVAL list', duckDbList('x', 'INTERVAL'), `[interval '1 month 2 us']`],
+    [
+      'TIMETZ list',
+      duckDbList('x', 'TIME WITH TIME ZONE'),
+      `['10:00:00+02'::timetz]`,
+    ],
+    ['TIME map', duckDbMap('x', 'TIME'), `map {'a': time '10:00:00'}`],
+    [
+      'struct',
+      duckDbStruct('x', { t: 'TIME', i: 'INTERVAL', l: 'TIME[]' }),
+      `{t: time '10:00:00', i: interval 3 day, l: [time '00:00:01']}`,
+    ],
+    [
+      'struct list',
+      duckDbList('x', 'STRUCT(t TIME, i INTERVAL)'),
+      `[{t: time '10:00:00', i: interval 3 day}]`,
+    ],
+  ])('%s', async (_, column, literal) => {
+    const table = pgTable('t', { x: column as ReturnType<typeof duckDbList> });
+    await connection.run(`create table t (x ${table.x.getSQLType()});
+      insert into t select ${literal}`);
+    const [row] = await db.select().from(table);
+    await db.insert(table).values(row!);
+    const [{ distinct }] = await db.execute<{ distinct: bigint }>(
+      sql`select count(distinct x::varchar) as "distinct" from t`
+    );
+    expect(await db.$count(table)).toBe(2);
+    expect(Number(distinct)).toBe(1);
+  });
+});
+
+test('duckDbMap() takes objects, Maps and { key, value } entries', async () => {
+  const t = pgTable('t', {
+    m: duckDbMap<Record<string, number>>('m', 'INTEGER', { mode: 'object' }),
+  });
+  await connection.run('create table t (m map(varchar, integer))');
+  type Value = Record<string, number>;
+  await db
+    .insert(t)
+    .values([
+      { m: { a: 1 } },
+      { m: new Map([['a', 1]]) as unknown as Value },
+      { m: [{ key: 'a', value: 1 }] as unknown as Value },
+    ]);
+  await db.appendRows(t, [{ m: new Map([['a', 1]]) as unknown as Value }]);
+  expect(await db.select().from(t)).toEqual(Array(4).fill({ m: { a: 1 } }));
+  await expect(
+    (async () => db.insert(t).values({ m: [1] as unknown as Value }))()
+  ).rejects.toThrow(/duckDbMap\(\) needs/);
+});
+
+test('type names keep the spaces and line breaks inside quotes', async () => {
+  const type = `STRUCT("a  b"   TIMESTAMP[],  "c\nd" ENUM('x  y'))[]`;
+  expect(normalizeTypeLiteral(type)).toBe(
+    `STRUCT("a  b" TIMESTAMP[], "c\nd" ENUM('x  y'))[]`
+  );
+  expect(parseStructFields(`"a  b" DATE, "c\nd" STRUCT("e\nf" INT)`)).toEqual([
+    { name: 'a  b', type: 'DATE' },
+    { name: 'c\nd', type: 'STRUCT("e\nf" INT)' },
+  ]);
+
+  // The element type decides how a Date is written.
+  const t = pgTable('t', {
+    s: duckDbStruct('s', {
+      o: 'STRUCT("a\nb" TIMESTAMP[])' as 'STRUCT(a DATE)',
+    }),
+  });
+  await connection.run(`set timezone = 'Asia/Tokyo';
+    create table t (s struct(o struct("a\nb" timestamp[])))`);
+  const at = new Date('2024-01-01T00:00:00Z');
+  await db.insert(t).values({ s: { o: { 'a\nb': [at] } } });
+  const [row] = await db.select().from(t);
+  expect(row!.s).toEqual({ o: { 'a\nb': [at] } });
+});

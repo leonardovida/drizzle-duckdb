@@ -267,7 +267,7 @@ import { DuckDBInstance } from '@duckdb/node-api';
 import { createDuckDBConnectionPool, drizzle } from '@duckdbfan/drizzle-duckdb';
 
 const instance = await DuckDBInstance.create('md:', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
+  motherduck_token: process.env.MOTHERDUCK_TOKEN!,
 });
 const pool = createDuckDBConnectionPool(instance, {
   size: 8,
@@ -456,7 +456,7 @@ MOTHERDUCK_TOKEN=your_token_here
 
 ```typescript
 const instance = await DuckDBInstance.create('md:', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
+  motherduck_token: process.env.MOTHERDUCK_TOKEN!,
 });
 ```
 

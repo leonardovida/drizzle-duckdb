@@ -9,11 +9,13 @@ nav_order: 1
 
 Install Drizzle DuckDB and its peer dependencies, `drizzle-orm` and `@duckdb/node-api`.
 
-{: .warning }
+For stable Drizzle ORM 0.40.1 through 0.45, use the [v2 documentation](https://github.com/leonardovida/drizzle-duckdb/tree/2.x) and the default npm release (`latest`).
 
-> Install `@duckdbfan/drizzle-duckdb`.
+```bash
+npm install @duckdbfan/drizzle-duckdb drizzle-orm @duckdb/node-api
+```
 
-Version 3 is a release candidate published under the `next` tag. It requires drizzle-orm 1.0, which is also a release candidate. A plain install without `@next` selects version 2.6, which works with drizzle-orm 0.40.1 to 0.45 and is documented on the [`2.x` branch](https://github.com/leonardovida/drizzle-duckdb/tree/2.x).
+For the public v3 release candidate, install the adapter with `@next` and Drizzle ORM 1.0 with `@rc` as shown below. The two packages have separate version numbers and npm tags.
 
 ## Package Installation
 
@@ -44,7 +46,7 @@ yarn add @duckdbfan/drizzle-duckdb@next drizzle-orm@rc @duckdb/node-api
 ## Peer Dependencies
 
 - **`drizzle-orm`**: version 1.0.0-rc.5 or a later release candidate, or a 1.x release from 1.0.0. npm snapshot builds such as `1.0.0-rc.4-5d5b77c` are outside the range. drizzle-orm 1.0 is a release candidate at the time of writing, and the `latest` tag on npm still installs 0.45. Install it with the `rc` tag, as in `drizzle-orm@rc`.
-- **`@duckdb/node-api`**: version 1.4.4 or newer, below 2.1.0. The `-r.N` release builds in that range, such as `1.4.4-r.1`, `1.5.6-r.2` and `2.0.1-r.1`, also match. The repository develops and tests against `2.0.1-r.1`. MotherDuck supports DuckDB 1.4.0 through 1.5.6 and 2.0.1, so on the 2.0 line use `2.0.1-r.1` or newer to connect to MotherDuck.
+- **`@duckdb/node-api`**: version 1.4.4 or newer and below 1.6.0, or 2.0.1 or newer and below 2.1.0. The `-r.N` release builds in those ranges, such as `1.4.4-r.1`, `1.5.6-r.2` and `2.0.1-r.1`, also match. 2.0.0 is excluded because MotherDuck does not accept DuckDB 2.0.0 clients. The repository develops and tests against `2.0.1-r.1`, and CI also runs the suite on `1.4.4-r.1`, `1.5.0-r.1` and `1.5.6-r.2`.
 
 ## Requirements
 
@@ -73,19 +75,17 @@ Create a test file to verify everything works:
 
 ```typescript
 // test.ts
-import { DuckDBInstance } from '@duckdb/node-api';
 import { drizzle } from '@duckdbfan/drizzle-duckdb';
 import { sql } from 'drizzle-orm';
 
 async function test() {
-  const instance = await DuckDBInstance.create(':memory:');
-  const connection = await instance.connect();
-  const db = drizzle(connection);
-
-  const result = await db.execute(sql`SELECT 'Hello, DuckDB!' as message`);
-  console.log(result[0].message); // Hello, DuckDB!
-
-  connection.closeSync();
+  const db = await drizzle(':memory:');
+  try {
+    const result = await db.execute(sql`SELECT 'Hello, DuckDB!' as message`);
+    console.log(result[0].message); // Hello, DuckDB!
+  } finally {
+    await db.close();
+  }
 }
 
 test();

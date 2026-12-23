@@ -1,4 +1,4 @@
-import { DuckDBInstance } from '@duckdb/node-api';
+import { DuckDBInstance, version as duckDbVersion } from '@duckdb/node-api';
 import { eq, sql } from 'drizzle-orm';
 import { integer, pgTable } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
@@ -159,26 +159,17 @@ describe('list, array and map values that cannot be bound as parameters', () => 
       .orderBy(lists.id);
     expect(rows).toEqual([{ nested: [[]] }, { nested: [[], [3, 4]] }]);
 
-    // DuckDB 2.0 quotes BLOB elements in a list cast to VARCHAR and 1.x does
-    // not, so compare the bytes instead of the text.
-    const detail = await db.execute<{
-      a: number;
-      ts: bigint;
-      b: string;
-      n: number;
-      empty: number;
-    }>(
+    const detail = await db.execute<{ a: number; ts: bigint; b: string }>(
       sql`select structs[1].a as a, epoch_us(structs[1].ts) as ts,
-        hex(blobs[1]) as b, len(blobs)::int as n,
-        octet_length(blobs[2])::int as empty
-        from nested_lists where id = 1`
+        blobs::varchar as b from nested_lists where id = 1`
     );
     expect(detail[0]).toEqual({
       a: 1,
       ts: instantMicros,
-      b: '0102',
-      n: 2,
-      empty: 0,
+      // DuckDB 2.0 quotes the blob text inside a VARCHAR cast of a list.
+      b: duckDbVersion().startsWith('v1.')
+        ? "[\\x01\\x02, '']"
+        : "['\\\\x01\\\\x02', '']",
     });
   });
 

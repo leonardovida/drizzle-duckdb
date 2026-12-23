@@ -1,7 +1,9 @@
 import {
   Column,
   SQL,
+  Subquery,
   getColumnTable,
+  getOriginalColumnFromAlias,
   getTableName,
   is,
   sql,
@@ -14,58 +16,54 @@ import {
   type SelectedFields,
 } from 'drizzle-orm/pg-core';
 import { resolveFieldDecoder } from './result-mapper.ts';
+import { assignOwnProperty } from '../own-property.ts';
 
 function mapEntries(
   obj: Record<string, unknown>,
   prefix?: string,
   fullJoin = false
 ): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(obj)
-      // Tables carry helper methods such as enableRLS; only skip functions so
-      // a column that shares one of those names is still selected.
-      .filter(([, value]) => typeof value !== 'function')
-      .map(([key, value]) => {
-        const qualified = prefix ? `${prefix}.${key}` : key;
-
-        if (fullJoin && is(value, Column)) {
-          return [
-            key,
-            sql`${value}`
-              .mapWith(value)
-              .as(`${getTableName(getColumnTable(value))}.${value.name}`),
-          ];
-        }
-
-        if (fullJoin && is(value, SQL)) {
-          const col = value
-            .getSQL()
-            .queryChunks.find((chunk) => is(chunk, Column));
-
-          const tableName = col && getTableName(getColumnTable(col));
-
-          return [key, value.as(tableName ? `${tableName}.${key}` : key)];
-        }
-
-        if (is(value, SQL) || is(value, Column)) {
-          const aliased = is(value, SQL) ? value : sql`${value}`.mapWith(value);
-          return [key, aliased.as(qualified)];
-        }
-
-        if (is(value, SQL.Aliased)) {
-          return [key, value];
-        }
-
-        if (typeof value === 'object' && value !== null) {
-          return [
-            key,
-            mapEntries(value as Record<string, unknown>, qualified, fullJoin),
-          ];
-        }
-
-        return [key, value];
-      })
-  );
+  const result: Record<string, unknown> = {};
+  for (const key of Object.keys(obj)) {
+    const value = obj[key];
+    // Skip methods such as enableRLS while retaining same-named columns.
+    if (typeof value === 'function') continue;
+    const qualified = prefix ? `${prefix}.${key}` : key;
+    let field: unknown = value;
+    if (is(value, Subquery)) {
+      // A scalar subquery renders with its own alias. Its fields refer back
+      // to the subquery, so walking them would never end.
+      field = value;
+    } else if (is(value, Column) && value.isAlias) {
+      // column.as('x') renders as its alias, which only exists once the
+      // original column is selected under that name.
+      const original = getOriginalColumnFromAlias(value);
+      field = sql`${original}`.mapWith(original).as(value.name);
+    } else if (is(value, Column)) {
+      const alias = fullJoin
+        ? `${getTableName(getColumnTable(value))}.${value.name}`
+        : qualified;
+      field = sql`${value}`.mapWith(value).as(alias);
+    } else if (is(value, SQL)) {
+      let alias = qualified;
+      if (fullJoin) {
+        const column = value
+          .getSQL()
+          .queryChunks.find((chunk) => is(chunk, Column));
+        const table = column && getTableName(getColumnTable(column));
+        alias = table ? `${table}.${key}` : key;
+      }
+      field = value.as(alias);
+    } else if (
+      value !== null &&
+      typeof value === 'object' &&
+      !is(value, SQL.Aliased)
+    ) {
+      field = mapEntries(value as Record<string, unknown>, qualified, fullJoin);
+    }
+    assignOwnProperty(result, key, field);
+  }
+  return result;
 }
 
 export function aliasFields(
@@ -126,13 +124,14 @@ export function exposeSubqueryFields<T extends Record<string, unknown>>(
 ): T {
   return Object.fromEntries(
     Object.entries(fields).map(([key, value]) => {
-      if (is(value, SQL.Aliased)) {
+      if (is(value, SQL.Aliased) || is(value, Subquery)) {
+        const name = is(value, Subquery) ? value._.alias : value.fieldAlias;
         const decoder = resolveFieldDecoder(value);
         return [
           key,
           is(decoder, Column)
-            ? renamedColumn(decoder, value.fieldAlias)
-            : sqlFieldColumn(value.fieldAlias, decoder),
+            ? renamedColumn(decoder, name)
+            : sqlFieldColumn(name, decoder),
         ];
       }
       if (isPlainObject(value)) {

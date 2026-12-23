@@ -27,7 +27,7 @@ import { drizzle } from '@duckdbfan/drizzle-duckdb';
 const db = await drizzle({
   connection: {
     path: 'md:',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
 });
 
@@ -47,7 +47,7 @@ import { DuckDBInstance } from '@duckdb/node-api';
 import { drizzle } from '@duckdbfan/drizzle-duckdb';
 
 const instance = await DuckDBInstance.create('md:', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
+  motherduck_token: process.env.MOTHERDUCK_TOKEN!,
 });
 const connection = await instance.connect();
 const db = drizzle(connection);
@@ -57,6 +57,35 @@ const db = drizzle(connection);
 >
 > Always use environment variables for tokens. Never hardcode credentials.
 
+### DuckDB Client Versions
+
+MotherDuck runs DuckDB 2.0.1 and accepts `@duckdb/node-api` clients on the 1.4, 1.5 and 2.0.1 lines. DuckDB 2.0.0 clients cannot connect, so the peer range skips 2.0.0. Use a 2.0.1 client for the newest features and optimizations. MotherDuck still accepts 1.4 and 1.5 clients, without the 2.0 optimizations.
+
+Some behavior depends on the client line:
+
+- DuckDB 2.0 aborts a transaction on every failed statement. DuckDB 1.x keeps it open after parser, binder and catalog errors. See [Transactions]({{ '/core/transactions' | relative_url }}).
+- The 2.0 table function overloads in `motherDuckTableFunction()`, such as `parquet_page_index`, the `read_single_*_file` readers and the newer Iceberg metadata functions, need a 2.0.1 client.
+- Use a 2.0.1 client for `TIMESTAMPTZ_NS`. Older clients can report these columns as `UNKNOWN`. MotherDuck rejects scans that read an unsupported column, even inside a cast or a nested type. Select only supported columns until you upgrade.
+- The [GitHub Flight helpers]({{ '/api/olap-helpers#sync-a-flight-from-github' | relative_url }}), version origins and [per-run usage]({{ '/api/olap-helpers#query-flight-usage' | relative_url }}) require a current MotherDuck extension for DuckDB 2.0.1. Check the loaded implementation with `SELECT md_version()`.
+- A sequence without a recorded value can return `NULL` for `last_value` in `duckdb_sequences()`. Use `bigint | null` for that field in a raw query.
+
+### Storage and triggers
+
+The [December 10 release](https://motherduck.com/docs/about-motherduck/release-notes/#december-10-2026) enables DuckDB 2.0 storage and DuckLake 1.1. MotherDuck upgrades existing DuckLake catalogs automatically. New writes use the new DuckDB storage format. Existing data keeps its format until rewritten.
+
+Use `db.execute()` or a SQL migration to create a [trigger](https://motherduck.com/docs/sql-reference/motherduck-sql-reference/create-trigger/). For example, given an `orders` table and an `order_log(order_id)` table, record every inserted ID with the following statement.
+
+```typescript
+await db.execute(sql`
+  create trigger log_order after insert on orders
+  for each row insert into order_log values (new.id)
+`);
+```
+
+The trigger writes in the same transaction as the insert. Rolling back the transaction also rolls back the log entries. Schema introspection does not generate triggers, so keep their definitions in migrations.
+
+The release also adds field-level scans and filter pushdown for newly written `VARIANT` data. Views and macros can use data-modifying CTEs and `NEAREST BY` joins. MotherDuck still excludes nested schemas and the Quack protocol.
+
 ### Bound the Connection Time
 
 By default the MotherDuck extension sets no overall deadline for opening a connection and keeps retrying network errors. Add `connection_timeout` to the path to fail fast instead, for example in a serverless handler with its own deadline:
@@ -65,7 +94,7 @@ By default the MotherDuck extension sets no overall deadline for opening a conne
 const db = await drizzle({
   connection: {
     path: 'md:?connection_timeout=30s',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
 });
 ```
@@ -78,7 +107,7 @@ By default, connecting to `md:` opens your default MotherDuck database. To conne
 
 ```typescript
 const instance = await DuckDBInstance.create('md:my_database', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
+  motherduck_token: process.env.MOTHERDUCK_TOKEN!,
 });
 ```
 
@@ -90,7 +119,7 @@ import { sql } from 'drizzle-orm';
 const db = await drizzle({
   connection: {
     path: 'md:my_database?attach_mode=single',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
 });
 
@@ -112,7 +141,7 @@ const results = await db.execute(sql`
 
 ## Querying Sample Data
 
-MotherDuck provides sample datasets. Here's an example querying the NYC taxi dataset:
+If your workspace has the `sample_data` share attached, query NYC taxi trips directly. The [runnable example]({{ '/examples/motherduck-nyc-taxi' | relative_url }}) also works without the share.
 
 ```typescript
 import { DuckDBInstance } from '@duckdb/node-api';
@@ -120,7 +149,7 @@ import { drizzle } from '@duckdbfan/drizzle-duckdb';
 import { sql } from 'drizzle-orm';
 
 const instance = await DuckDBInstance.create('md:', {
-  motherduck_token: process.env.MOTHERDUCK_TOKEN,
+  motherduck_token: process.env.MOTHERDUCK_TOKEN!,
 });
 const connection = await instance.connect();
 const db = drizzle(connection);
@@ -128,19 +157,20 @@ const db = drizzle(connection);
 // Query the sample NYC taxi data
 const trips = await db.execute(sql`
   SELECT
-    pickup_datetime,
-    dropoff_datetime,
+    tpep_pickup_datetime,
+    tpep_dropoff_datetime,
     passenger_count,
     trip_distance,
     total_amount
   FROM sample_data.nyc.taxi
-  WHERE pickup_datetime >= '2019-01-01'
+  WHERE tpep_pickup_datetime >= '2019-01-01'
   LIMIT 10
 `);
 
 console.log(trips);
 
 connection.closeSync();
+instance.closeSync();
 ```
 
 ## Schema Introspection
@@ -325,7 +355,7 @@ const db = await drizzle({
   connection: {
     path: 'md:my_database?attach_mode=single',
     options: {
-      motherduck_token: process.env.MOTHERDUCK_READ_SCALING_TOKEN,
+      motherduck_token: process.env.MOTHERDUCK_READ_SCALING_TOKEN!,
       motherduck_session_name: 'analytics-dashboard',
     },
   },
@@ -386,7 +416,7 @@ import { sql } from 'drizzle-orm';
 
 async function getAnalytics() {
   const instance = await DuckDBInstance.create('md:', {
-    motherduck_token: process.env.MOTHERDUCK_TOKEN,
+    motherduck_token: process.env.MOTHERDUCK_TOKEN!,
   });
   const connection = await instance.connect();
   const db = drizzle(connection);

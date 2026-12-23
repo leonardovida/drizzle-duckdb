@@ -67,14 +67,14 @@ function normalizeActionBenchRow(row: unknown): NormalizedBenchRow {
   };
 }
 
-function normalizeLegacyResult(row: unknown): NormalizedBenchRow {
+function normalizeHzResult(row: unknown): NormalizedBenchRow {
   if (
     !isRecord(row) ||
     typeof row.name !== 'string' ||
     typeof row.hz !== 'number' ||
     (row.rme !== undefined && typeof row.rme !== 'number')
   ) {
-    throw new Error('Invalid legacy perf row');
+    throw new Error('Invalid benchmark throughput or relative margin');
   }
 
   return {
@@ -84,15 +84,38 @@ function normalizeLegacyResult(row: unknown): NormalizedBenchRow {
   };
 }
 
+// Vitest stores measurements under each file and group. Filtered benchmarks
+// have no throughput. The same reader powers perf:run and perf:compare.
+function normalizeVitestFiles(files: unknown[]): NormalizedBenchRow[] {
+  const rows: NormalizedBenchRow[] = [];
+  for (const file of files) {
+    if (!isRecord(file) || !Array.isArray(file.groups)) {
+      throw new Error('Invalid Vitest benchmark file');
+    }
+    for (const group of file.groups) {
+      if (!isRecord(group) || !Array.isArray(group.benchmarks)) {
+        throw new Error('Invalid Vitest benchmark group');
+      }
+      for (const bench of group.benchmarks) {
+        if (isRecord(bench) && bench.hz == null) continue;
+        rows.push(normalizeHzResult(bench));
+      }
+    }
+  }
+  return rows;
+}
+
 export function normalizePerfFile(input: unknown): NormalizedBenchRow[] {
   let rows: NormalizedBenchRow[];
   if (Array.isArray(input)) {
     rows = input.map(normalizeActionBenchRow);
   } else if (isRecord(input) && Array.isArray(input.results)) {
-    rows = input.results.map(normalizeLegacyResult);
+    rows = input.results.map(normalizeHzResult);
+  } else if (isRecord(input) && Array.isArray(input.files)) {
+    rows = normalizeVitestFiles(input.files);
   } else {
     throw new Error(
-      'Unsupported benchmark file format. Expected action-bench rows or a legacy { results: [...] } payload.'
+      'Unsupported benchmark file format. Expected action-bench rows, Vitest benchmark JSON or a legacy { results: [...] } payload.'
     );
   }
   const names = new Set<string>();

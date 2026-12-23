@@ -218,8 +218,8 @@ export function buildDuckLakeAttachSql(config: DuckLakeConfig): string {
   return buildNormalizedDuckLakeAttachSql(normalizeDuckLakeConfig(config));
 }
 
-function resolveLocalCatalogPath(catalog: string): string {
-  let path = catalog.trim();
+export function resolveLocalCatalogPath(catalog: string): string {
+  let path = stripDuckLakePrefix(catalog);
   if (/^duckdb:/i.test(path)) {
     path = path.slice('duckdb:'.length);
   }
@@ -468,7 +468,7 @@ export interface DuckLakeMergeAdjacentFilesOptions {
   maxCompactedFiles?: number | bigint | SQLWrapper;
   /**
    * Only merge files written at or after this time. MotherDuck DuckLake and
-   * the DuckLake extension for DuckDB 2.0 support it. The one that ships for
+   * the DuckLake extension for DuckDB 2.0.1 support it. The one that ships for
    * DuckDB 1.5.6 does not.
    */
   newerThan?: Date | string | SQLWrapper;

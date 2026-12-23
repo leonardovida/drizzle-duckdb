@@ -1,8 +1,14 @@
 import { is } from 'drizzle-orm/entity';
-import { sql, Subquery, type SQLWrapper } from 'drizzle-orm';
+import {
+  sql,
+  Subquery,
+  type GetColumnData,
+  type SQLWrapper,
+} from 'drizzle-orm';
 import type { AnyPgColumn, PgTable } from 'drizzle-orm/pg-core';
 import type { PgViewBase } from 'drizzle-orm/pg-core/view-base';
 import type { SelectedFields } from 'drizzle-orm/pg-core/query-builders';
+import type { SelectResultFields } from 'drizzle-orm/query-builders/select.types';
 import type { AnyRelations, EmptyRelations } from 'drizzle-orm/relations';
 import { SQL, isSQLWrapper } from 'drizzle-orm/sql/sql';
 import { Column, getColumnTable, getTableName } from 'drizzle-orm';
@@ -11,15 +17,23 @@ import { assignOwnProperty } from './own-property.ts';
 import type { DuckDBTransaction } from './session.ts';
 import { resolveFieldDecoder } from './sql/result-mapper.ts';
 
+/** `count(*)` or `count(expr)` as a number. A raw count is a bigint. */
 export const countN = (expr: SQLWrapper = sql`*`) =>
   sql<number>`count(${expr})`.mapWith(Number);
 
+/**
+ * `sum(expr)` as a number. Drizzle's `sum()` returns a string. Without rows,
+ * or when every value is NULL, the result is null, as in SQL. Use
+ * `coalesce` in SQL when you need 0.
+ */
 export const sumN = (expr: SQLWrapper) =>
   sql<number>`sum(${expr})`.mapWith(Number);
 
+/** `avg(expr)` as a number, or null without rows. */
 export const avgN = (expr: SQLWrapper) =>
   sql<number>`avg(${expr})`.mapWith(Number);
 
+/** `sum(distinct expr)` as a number, or null without rows. */
 export const sumDistinctN = (expr: SQLWrapper) =>
   sql<number>`sum(distinct ${expr})`.mapWith(Number);
 
@@ -30,6 +44,8 @@ function isDecimalColumn(expr: SQLWrapper): boolean {
 }
 
 /**
+ * Interpolated percentile as a number, such as `percentileCont(0.9, t.ms)`.
+ *
  * DuckDB keeps a DECIMAL column's scale in PERCENTILE_CONT, so the median of
  * 1.10 and 2.25 is 1.67. DECIMAL columns are read as DOUBLE to interpolate
  * like Postgres. Other expressions pass through, because DuckDB cannot cast
@@ -40,6 +56,7 @@ export const percentileCont = (p: number, expr: SQLWrapper) =>
     isDecimalColumn(expr) ? sql`CAST(${expr} AS DOUBLE)` : expr
   })`.mapWith(Number);
 
+/** `percentileCont(0.5, expr)`. */
 export const median = (expr: SQLWrapper) => percentileCont(0.5, expr);
 
 /**
@@ -47,10 +64,14 @@ export const median = (expr: SQLWrapper) => percentileCont(0.5, expr);
  * the argument does: a column keeps its decoder, as in a plain select. The
  * alias of an aliased field names the selection, so it is left out here.
  */
-export const anyValue = <T = unknown>(expr: SQLWrapper): SQL<T> => {
+export function anyValue<TColumn extends AnyPgColumn>(
+  expr: TColumn
+): SQL<GetColumnData<TColumn>>;
+export function anyValue<T = unknown>(expr: SQLWrapper): SQL<T>;
+export function anyValue(expr: SQLWrapper): SQL {
   const inner = is(expr, SQL.Aliased) ? expr.sql : expr;
-  return sql`any_value(${inner})`.mapWith(resolveFieldDecoder(inner)) as SQL<T>;
-};
+  return sql`any_value(${inner})`.mapWith(resolveFieldDecoder(inner));
+}
 
 type LanceSqlArgument =
   SQLWrapper | string | number | boolean | readonly unknown[];
@@ -207,15 +228,22 @@ function overClause(options?: PartitionOrder) {
   return sql`over (${sql.join(chunks, sql` `)})`;
 }
 
+/** `row_number()`. Example: `rowNumber({ partitionBy: t.user, orderBy: t.at })`. */
 export const rowNumber = (options?: PartitionOrder) =>
   sql<number>`row_number() ${overClause(options)}`.mapWith(Number);
 
+/** `rank()`: tied rows share a rank and leave a gap after it. */
 export const rank = (options?: PartitionOrder) =>
   sql<number>`rank() ${overClause(options)}`.mapWith(Number);
 
+/** `dense_rank()`: tied rows share a rank without a gap. */
 export const denseRank = (options?: PartitionOrder) =>
   sql<number>`dense_rank() ${overClause(options)}`.mapWith(Number);
 
+/**
+ * The value `offset` rows earlier in the window, or `defaultValue`. Write a
+ * constant default as SQL, such as sql`0`.
+ */
 export const lag = <T = unknown>(
   expr: SQLWrapper,
   offset = 1,
@@ -226,6 +254,7 @@ export const lag = <T = unknown>(
     ? sql<T>`lag(${expr}, ${offset}, ${defaultValue}) ${overClause(options)}`
     : sql<T>`lag(${expr}, ${offset}) ${overClause(options)}`;
 
+/** The value `offset` rows later in the window. See `lag()`. */
 export const lead = <T = unknown>(
   expr: SQLWrapper,
   offset = 1,
@@ -254,9 +283,27 @@ function keyAlias(key: SQLWrapper, fallback: string): string {
 export type OlapDatabase<TRelations extends AnyRelations = EmptyRelations> =
   DuckDBDatabase<TRelations> | DuckDBTransaction<TRelations>;
 
-export class OlapBuilder<TRelations extends AnyRelations = EmptyRelations> {
+/** Group keys that leave the row type open: none yet, or an array. */
+type UntypedKeys = undefined | readonly GroupKey[];
+
+/**
+ * The rows of an OLAP query. Named group keys give a typed row. With an array
+ * of keys the result names exist only at runtime, so rows stay `any`.
+ */
+export type OlapRows<TKeys, TNonAggregates, TMeasures> =
+  TKeys extends UntypedKeys
+    ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      any
+    : Promise<SelectResultFields<TKeys & TNonAggregates & TMeasures>[]>;
+
+export class OlapBuilder<
+  TRelations extends AnyRelations = EmptyRelations,
+  TKeys extends Record<string, GroupKey> | UntypedKeys = undefined,
+  TNonAggregates extends NonAggMap = {},
+  TMeasures extends MeasureMap = {},
+> {
   private source?: PgTable | Subquery | PgViewBase | SQL;
-  private keys: GroupKey[] = [];
+  private keys: [alias: string, key: GroupKey][] = [];
   private measureMap: MeasureMap = {};
   private nonAggregates: NonAggMap = {};
   private wrapNonAggWithAnyValue = false;
@@ -264,28 +311,50 @@ export class OlapBuilder<TRelations extends AnyRelations = EmptyRelations> {
 
   constructor(private db: OlapDatabase<TRelations>) {}
 
+  /** This builder, seen with the types a setter just added. */
+  private typed<TBuilder>(): TBuilder {
+    return this as unknown as TBuilder;
+  }
+
+  /** The table, view, subquery or SQL source to aggregate. */
   from(source: PgTable | Subquery | PgViewBase | SQL): this {
     this.source = source;
     return this;
   }
 
-  groupBy(keys: GroupKey[]): this {
-    this.keys = keys;
-    return this;
+  /**
+   * The dimensions to group by. Name them for typed rows with those keys:
+   * `groupBy({ region: sales.region })`. An array names columns
+   * `table.column` in the result, and its rows are untyped.
+   */
+  groupBy<TNewKeys extends Record<string, GroupKey> | readonly GroupKey[]>(
+    keys: TNewKeys
+  ): OlapBuilder<TRelations, TNewKeys, TNonAggregates, TMeasures> {
+    this.keys = Array.isArray(keys)
+      ? keys.map((key: GroupKey, idx) => [keyAlias(key, `key_${idx}`), key])
+      : Object.entries(keys as Record<string, GroupKey>);
+    return this.typed();
   }
 
-  measures(measures: MeasureMap): this {
+  /** The aggregates to compute, by result key. */
+  measures<TNewMeasures extends MeasureMap>(
+    measures: TNewMeasures
+  ): OlapBuilder<TRelations, TKeys, TNonAggregates, TNewMeasures> {
     this.measureMap = measures;
-    return this;
+    return this.typed();
   }
 
-  selectNonAggregates(
-    fields: NonAggMap,
+  /**
+   * Extra columns that are not group keys. `{ anyValue: true }` wraps each in
+   * `any_value()`, which DuckDB needs unless the column depends on the keys.
+   */
+  selectNonAggregates<TNewFields extends NonAggMap>(
+    fields: TNewFields,
     options: { anyValue?: boolean } = {}
-  ): this {
+  ): OlapBuilder<TRelations, TKeys, TNewFields, TMeasures> {
     this.nonAggregates = fields;
     this.wrapNonAggWithAnyValue = options.anyValue ?? false;
-    return this;
+    return this.typed();
   }
 
   orderBy(...clauses: ValueExpr[]): this {
@@ -293,8 +362,11 @@ export class OlapBuilder<TRelations extends AnyRelations = EmptyRelations> {
     return this;
   }
 
-  // The result type stays `any` for compatibility: the selection is built at
-  // runtime, so the builder cannot infer measure and dimension keys.
+  /**
+   * The select query, to extend with `.limit()`, `.having()` or `.toSQL()`.
+   * Its type is `any`, because the selection is built at runtime. Use `run()`
+   * for typed rows.
+   */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   build(): any {
     if (!this.source) {
@@ -322,8 +394,8 @@ export class OlapBuilder<TRelations extends AnyRelations = EmptyRelations> {
       assignOwnProperty(selection, alias, expr);
     };
 
-    this.keys.forEach((key, idx) => {
-      add(keyAlias(key, `key_${idx}`), key, 'group key');
+    this.keys.forEach(([alias, key]) => {
+      add(alias, key, 'group key');
     });
 
     Object.entries(this.nonAggregates).forEach(([alias, expr]) => {
@@ -338,12 +410,20 @@ export class OlapBuilder<TRelations extends AnyRelations = EmptyRelations> {
       add(alias, expr, 'measure');
     });
 
+    // DuckDB matches a grouped expression by its text, where the same value has
+    // a different parameter number, and reads an alias that is also a column
+    // name as the column. The position in the select list names the key itself.
+    const positions = Object.keys(selection);
+    const groupBy = this.keys.map(([alias, key]) =>
+      is(key, Column) ? key : sql.raw(String(positions.indexOf(alias) + 1))
+    );
+
     // $dynamic() only widens the builder type so orderBy can be applied
     // conditionally. It returns the same builder at runtime.
     const query = this.db
       .select(selection as SelectedFields)
       .from(this.source)
-      .groupBy(...this.keys)
+      .groupBy(...groupBy)
       .$dynamic();
 
     return this.orderByClauses.length > 0
@@ -351,12 +431,23 @@ export class OlapBuilder<TRelations extends AnyRelations = EmptyRelations> {
       : query;
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  run(): any {
+  /** Run the query. Rows are typed when `groupBy()` got named keys. */
+  run(): OlapRows<TKeys, TNonAggregates, TMeasures> {
     return this.build();
   }
 }
 
+/**
+ * Build a grouped aggregate query.
+ *
+ * @example
+ * const rows = await olap(db)
+ *   .from(sales)
+ *   .groupBy({ region: sales.region })
+ *   .measures({ revenue: sumN(sales.total), orders: countN() })
+ *   .run();
+ * // { region: string; revenue: number; orders: number }[]
+ */
 export const olap = <TRelations extends AnyRelations = EmptyRelations>(
   db: OlapDatabase<TRelations>
 ) => new OlapBuilder<TRelations>(db);

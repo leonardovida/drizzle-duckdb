@@ -1,14 +1,18 @@
 #!/usr/bin/env node
 import { DuckDBInstance } from '@duckdb/node-api';
 import { sql } from 'drizzle-orm';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
 import { closeClientConnection, closeDuckDbInstance } from '../client.ts';
 import type { DuckDBDatabase } from '../driver.ts';
 import { drizzle } from '../index.ts';
-import { configureDuckLake } from '../ducklake.ts';
+import {
+  configureDuckLake,
+  isDuckDbFileCatalog,
+  resolveLocalCatalogPath,
+} from '../ducklake.ts';
 import { introspect } from '../introspect.ts';
 import {
   CliUsageError,
@@ -146,6 +150,46 @@ function formatNames(names: string[]): string {
     : '(none)';
 }
 
+// Paths alone miss hard links, symlinks and case variants on a local disk.
+// Check both outputs before opening the catalog or truncating either file.
+function sameFile(left: string, right: string): boolean {
+  if (path.resolve(left) === path.resolve(right)) return true;
+  const a = statSync(left, { bigint: true, throwIfNoEntry: false });
+  if (!a) return false;
+  const b = statSync(right, { bigint: true, throwIfNoEntry: false });
+  return !!b && a.dev === b.dev && a.ino === b.ino;
+}
+
+function checkOutputPaths(options: CliOptions): void {
+  const { outFile, outMeta, url, ducklake } = options;
+  if (outMeta && sameFile(outFile, outMeta)) {
+    throw new CliUsageError('--out and --json must name different files.');
+  }
+  const inputs: string[] = [];
+  if (url && isLocalDatabasePath(url)) inputs.push(url);
+  else if (url && isDuckDbFileCatalog(url) && !url.startsWith(':memory:')) {
+    inputs.push(resolveLocalCatalogPath(url));
+  }
+  if (ducklake && isDuckDbFileCatalog(ducklake.catalog)) {
+    const catalog = resolveLocalCatalogPath(ducklake.catalog);
+    if (catalog !== ':memory:') inputs.push(catalog);
+  }
+  for (const [flag, file] of [
+    ['--out', outFile],
+    ['--json', outMeta],
+  ] as const) {
+    if (!file) continue;
+    if (statSync(file, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new CliUsageError(`${flag} must name a file, not a directory.`);
+    }
+    if (inputs.some((input) => sameFile(input, file))) {
+      throw new CliUsageError(
+        `${flag} must not overwrite the database or DuckLake catalog.`
+      );
+    }
+  }
+}
+
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
@@ -165,10 +209,15 @@ async function main() {
     );
   }
 
-  const instanceOptions =
-    options.url.startsWith('md:') && process.env.MOTHERDUCK_TOKEN
-      ? { motherduck_token: process.env.MOTHERDUCK_TOKEN }
-      : undefined;
+  checkOutputPaths(options);
+  let instanceOptions: Record<string, string> | undefined;
+  if (options.url.startsWith('md:') && process.env.MOTHERDUCK_TOKEN) {
+    instanceOptions = { motherduck_token: process.env.MOTHERDUCK_TOKEN };
+  } else if (isLocalDatabasePath(options.url) && !options.ducklake) {
+    // Works on write-protected files and next to other readers. Attaching a
+    // DuckLake catalog can need write access.
+    instanceOptions = { access_mode: 'READ_ONLY' };
+  }
 
   const instance = await DuckDBInstance.create(options.url, instanceOptions);
   const connection = await instance.connect();
@@ -192,13 +241,20 @@ async function main() {
     });
 
     await mkdir(path.dirname(options.outFile), { recursive: true });
-    await writeFile(options.outFile, result.files.schemaTs, 'utf8');
     if (options.outMeta) {
       await mkdir(path.dirname(options.outMeta), { recursive: true });
+    }
+    // The attach or mkdir calls can create paths that did not exist above.
+    checkOutputPaths(options);
+    const metaExisted = options.outMeta && existsSync(options.outMeta);
+    await writeFile(options.outFile, result.files.schemaTs, 'utf8');
+    if (options.outMeta) {
       await writeFile(
         options.outMeta,
         JSON.stringify(result.files.metaJson, null, 2),
-        'utf8'
+        // A newly created schema can also make its alias appear. Never
+        // truncate that file via a second name on a case-insensitive disk.
+        { encoding: 'utf8', flag: metaExisted ? 'w' : 'wx' }
       );
     }
 

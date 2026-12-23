@@ -51,7 +51,7 @@ const db2 = await drizzle('./app.duckdb', { pool: { size: 8 } });
 const db3 = await drizzle({
   connection: {
     path: 'md:',
-    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN },
+    options: { motherduck_token: process.env.MOTHERDUCK_TOKEN! },
   },
 });
 
@@ -82,10 +82,12 @@ A DuckDB database path such as `':memory:'`, `'./file.duckdb'`, `'md:'` or `'md:
 interface DuckDBConnectionConfig {
   /** Database path: ':memory:', './file.duckdb', 'md:', 'md:database' */
   path: string;
-  /** DuckDB instance options (e.g., motherduck_token) */
+  /** DuckDB instance options, such as motherduck_token or threads */
   options?: Record<string, string>;
 }
 ```
+
+An option whose value is `undefined` or `null` throws an error that names it, so an unset environment variable is easy to spot.
 
 ### client
 
