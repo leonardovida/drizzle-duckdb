@@ -39,12 +39,11 @@ import {
   resolveFieldDecoder,
   type RelationalSelectionItem,
 } from './sql/result-mapper.ts';
+import { arrayItemColumn, arraySuffix } from './array-types.ts';
+import { appendValueOf } from './value-wrappers-core.ts';
 import { TransactionRollbackError } from 'drizzle-orm/errors';
 import type { DuckDBDialect } from './dialect.ts';
-import {
-  DUCKDB_ARRAY_COLUMN_TYPING,
-  relationalSelectionOf,
-} from './dialect.ts';
+import { isArrayTyping, relationalSelectionOf } from './dialect.ts';
 import type {
   DuckDBClientLike,
   DuckDBConnectionPool,
@@ -311,9 +310,7 @@ function getScalarParamIndexes(
     const param = params[index];
     const typing = typings?.[index];
     const isScalar =
-      (typing !== undefined &&
-        typing !== 'none' &&
-        typing !== DUCKDB_ARRAY_COLUMN_TYPING) ||
+      (typing !== undefined && typing !== 'none' && !isArrayTyping(typing)) ||
       (is(param, Param) &&
         is(param.value, Placeholder) &&
         is(param.encoder, Column) &&
@@ -342,7 +339,7 @@ function bindEmptyArrays(
     if (values[index] !== '{}') continue;
     const param = source[index];
     const isArrayParam =
-      typings?.[index] === DUCKDB_ARRAY_COLUMN_TYPING ||
+      isArrayTyping(typings?.[index]) ||
       (is(param, Param) && is(param.encoder, PgArray));
     if (!isArrayParam) continue;
     if (result === values) result = values.slice();
@@ -354,37 +351,65 @@ function bindEmptyArrays(
 function isNumericColumn(decoder: unknown): boolean {
   return (
     is(decoder, Column) &&
-    (decoder as Column).columnType.startsWith('PgNumeric')
+    arrayItemColumn(decoder as Column).columnType.startsWith('PgNumeric')
   );
 }
 
 /**
  * DECIMAL columns are read as exact strings so numeric() columns keep every
- * digit, as node-postgres does for NUMERIC. Any other field, such as
- * sql`sum(${t.price})`, keeps the JS number it had before.
+ * digit, as node-postgres does for NUMERIC. Fields that decode to a string,
+ * such as Drizzle's sum() and avg(), keep them too, without trailing zeros.
+ * Any other field, such as sql`sum(${t.price})`, gets a JS number.
  */
 function restoreNonNumericDecimals(
   rows: unknown[][],
-  fields: readonly { field: unknown }[],
+  fields: readonly unknown[],
   decimalColumns: readonly number[]
 ): void {
-  const toNumber = decimalColumns.filter(
-    (index) =>
-      !isNumericColumn(
-        fields[index] && resolveFieldDecoder(fields[index].field)
-      )
-  );
-  if (toNumber.length === 0) {
+  const steps: Array<[index: number, convert: (text: string) => unknown]> = [];
+  for (const index of decimalColumns) {
+    const decoder =
+      fields[index] === undefined
+        ? undefined
+        : resolveFieldDecoder(fields[index]);
+    if (isNumericColumn(decoder)) continue;
+    steps.push([
+      index,
+      decoder?.mapFromDriverValue === String ? trimDecimal : Number,
+    ]);
+  }
+  if (steps.length === 0) {
     return;
   }
   for (const row of rows) {
-    for (const index of toNumber) {
-      const value = row[index];
-      if (typeof value === 'string') {
-        row[index] = Number(value);
-      }
+    for (const [index, convert] of steps) {
+      row[index] = mapDecimalText(row[index], convert);
     }
   }
+}
+
+function mapDecimalText(
+  value: unknown,
+  convert: (text: string) => unknown
+): unknown {
+  if (typeof value === 'string') return convert(value);
+  return Array.isArray(value)
+    ? value.map((item) => mapDecimalText(item, convert))
+    : value;
+}
+
+function trimDecimal(text: string): string {
+  return text.includes('.') ? text.replace(/\.?0+$/, '') : text;
+}
+
+/** numeric().array() columns need exact text for the items of their lists. */
+function exactDecimalsFor(fields: readonly unknown[]): true | 'lists' {
+  return fields.some((field) => {
+    const decoder = field !== undefined && resolveFieldDecoder(field);
+    return isNumericColumn(decoder) && arraySuffix(decoder as Column) !== '';
+  })
+    ? 'lists'
+    : true;
 }
 
 interface QueryParamPreparationOptions {
@@ -586,19 +611,21 @@ export class DuckDBPreparedQuery<
     const relationalSelection = customResultMapper
       ? this.relationalSelection
       : undefined;
+    const decimalFields = (relationalSelection ?? fields)?.map(
+      ({ field }) => field
+    );
     const { rows, exactDecimalColumns } = await executeArraysOnClient(
       this.client,
       queryString,
       params,
       {
         prepareCache: this.prepareCache,
-        exactDecimals: !customResultMapper || relationalSelection !== undefined,
+        exactDecimals: decimalFields && exactDecimalsFor(decimalFields),
         decimalMode: this.decimalMode,
         dateParams: this.dateParams,
       }
     );
 
-    const decimalFields = relationalSelection ?? fields;
     if (exactDecimalColumns && decimalFields && this.decimalMode !== 'string') {
       restoreNonNumericDecimals(rows, decimalFields, exactDecimalColumns);
     }
@@ -1008,7 +1035,8 @@ export class DuckDBSession<
 
   /**
    * Append rows with DuckDB's appender, which is much faster than a
-   * multi-row INSERT. Returns the number of rows appended.
+   * multi-row INSERT. Returns the number of rows appended. Either every row is
+   * appended or none is.
    */
   async appendRows(
     table: PgTable,
@@ -1026,6 +1054,12 @@ export class DuckDBSession<
       keyOf.set(column, key);
     }
     const byName = new Map(columns.map((column) => [column.name, column]));
+
+    // The appender commits each full buffer by itself, so a later failure
+    // would leave the first rows in the table.
+    if (rows.length > APPENDER_BUFFER_ROWS && !(await this.inTransaction())) {
+      return this.transaction((tx) => tx.appendRows(table, rows as never));
+    }
 
     return runStatement(
       this.client,
@@ -1076,8 +1110,13 @@ export class DuckDBSession<
                   `appendRows(): column "${column.name}" got a SQL expression, which the appender cannot evaluate. Use db.insert() for such rows.`
                 );
               }
-              const driverValue = column.mapToDriverValue(value);
+              // The appender takes a list, not Drizzle's '{...}' array text.
+              const driverValue = is(column, PgArray)
+                ? column.mapToDriverValue(value as unknown[], true)
+                : column.mapToDriverValue(value);
               if (is(driverValue, SQL)) {
+                const appendValue = appendValueOf(driverValue);
+                if (appendValue !== undefined) return appendValue;
                 throw new Error(
                   `appendRows(): column "${column.name}" encodes this value as a SQL literal (a struct, union, empty list, or a list of objects or blobs), which the appender cannot take. Use db.insert() for such rows.`
                 );
@@ -1087,6 +1126,21 @@ export class DuckDBSession<
           }
         )
     );
+  }
+
+  /**
+   * Whether statements on this session run in a transaction, including one
+   * the caller opened with a raw BEGIN. DuckDB numbers transactions, so two
+   * statements share a number only inside one. A second BEGIN would fail, and
+   * from DuckDB 2.0 a failed statement aborts the open transaction.
+   */
+  private async inTransaction(): Promise<boolean> {
+    if (this.currentScope()) return true;
+    if (isPool(this.client) || !isNodeApiConnection(this.client)) return false;
+    const current = () =>
+      executeOnClient(this.client, 'select txid_current() as id', []);
+    const [[first], [second]] = [await current(), await current()];
+    return first?.id === second?.id;
   }
 
   markRollbackOnly(cause?: unknown): void {
@@ -1347,6 +1401,9 @@ export class DuckDBTransaction<
     }
   }
 }
+
+/** Rows DuckDB's appender buffers before it writes them to the table. */
+const APPENDER_BUFFER_ROWS = 204_800;
 
 export type GenericRowData<T extends RowData = RowData> = T;
 

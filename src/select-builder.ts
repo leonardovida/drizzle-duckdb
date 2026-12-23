@@ -21,6 +21,7 @@ import {
   exposeSubqueryFields,
   getSelectSourceFields,
 } from './sql/selection.ts';
+import { inlineCount } from './sql/inline-count.ts';
 import type { DuckDBDialect } from './dialect.ts';
 import type { DrizzleTypeError } from 'drizzle-orm/utils';
 
@@ -38,12 +39,61 @@ type SubqueryConstructor = new (
   usedTables?: string[]
 ) => Subquery;
 
+type CountedClause = { limit?: unknown; offset?: unknown };
+
 type SelectInternals = {
-  config: { fields: Record<string, unknown> };
+  config: CountedClause & {
+    fields: Record<string, unknown>;
+    setOperators?: CountedClause[];
+  };
+  getSQL(): SQL;
+  toSQL(): unknown;
+  _prepare(name?: string): unknown;
   tableName: string | undefined;
   as(alias: string): Subquery;
   getSelectedFields(): Record<string, unknown>;
 };
+
+/**
+ * DuckDB rejects bound LIMIT and OFFSET values in a correlated subquery, so a
+ * select that becomes part of another query renders them as literals. toSQL()
+ * and _prepare() render the outermost query, which keeps its params.
+ */
+function inlineNestedCounts<T>(select: T): T {
+  const internals = select as unknown as SelectInternals;
+  const render = internals.getSQL.bind(internals);
+  let outermost = false;
+
+  internals.getSQL = () => {
+    if (outermost) return render();
+    const { config } = internals;
+    const clauses = [config, ...(config.setOperators ?? [])];
+    const counts = clauses.map(({ limit, offset }) => ({ limit, offset }));
+    try {
+      for (const clause of clauses) {
+        clause.limit = inlineCount(clause.limit, 'limit');
+        clause.offset = inlineCount(clause.offset, 'offset');
+      }
+      return render();
+    } finally {
+      clauses.forEach((clause, index) => Object.assign(clause, counts[index]));
+    }
+  };
+
+  const asOutermost =
+    <TArgs extends unknown[], TResult>(run: (...args: TArgs) => TResult) =>
+    (...args: TArgs): TResult => {
+      outermost = true;
+      try {
+        return run(...args);
+      } finally {
+        outermost = false;
+      }
+    };
+  internals.toSQL = asOutermost(internals.toSQL.bind(internals));
+  internals._prepare = asOutermost(internals._prepare.bind(internals));
+  return select;
+}
 
 /**
  * Keep the fields of `select` qualified by the subquery alias when it becomes
@@ -135,16 +185,18 @@ export class DuckDBSelectBuilder<
       fields = getSelectSourceFields(src, isPartialSelect);
     }
 
-    return qualifySubqueryFields(
-      new PgSelectBase({
-        table: src,
-        fields,
-        isPartialSelect,
-        session: this._session,
-        dialect: this._dialect,
-        withList: this._withList,
-        distinct: this._distinct,
-      })
+    return inlineNestedCounts(
+      qualifySubqueryFields(
+        new PgSelectBase({
+          table: src,
+          fields,
+          isPartialSelect,
+          session: this._session,
+          dialect: this._dialect,
+          withList: this._withList,
+          distinct: this._distinct,
+        })
+      )
     ) as unknown as CreatePgSelectFromBuilderMode<
       TBuilderMode,
       GetSelectTableName<TFrom>,

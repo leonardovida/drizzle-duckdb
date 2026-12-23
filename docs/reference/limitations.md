@@ -80,7 +80,7 @@ If a result column has a type the installed `@duckdb/node-api` cannot convert, t
 
 A `numeric()` column returns the exact DECIMAL value as a string, as node-postgres does for NUMERIC. `numeric('amount', { precision: 38, scale: 10 })` keeps all 38 digits.
 
-By default, other DECIMAL results use JavaScript numbers, which lose precision beyond about 15 significant digits. Set `decimalMode: 'string'` when creating the driver to preserve DECIMAL values in raw queries, nested lists, structs and maps, streaming and columnar reads. Relational results preserve numeric columns and decimal leaves in these nested column types before JSON serialization. SQL expressions returning DECIMAL use strings too, so their TypeScript annotations should reflect that policy. Explicit `mapWith(Number)`, numeric-mode columns and Number-based aggregate helpers still convert to a number. Relational SQL extras with unknown result types and numbers embedded in JSON require explicit casts, since their serialization cannot recover precision. Third-party Arrow providers control their own output conversion.
+Drizzle's `sum()` and `avg()` also return strings, and `sum()` of a DECIMAL keeps every digit. By default, other DECIMAL results use JavaScript numbers, which lose precision beyond about 15 significant digits. Set `decimalMode: 'string'` when creating the driver to preserve DECIMAL values in raw queries, nested lists, structs and maps, streaming and columnar reads. Relational results preserve numeric columns and decimal leaves in these nested column types before JSON serialization. SQL expressions returning DECIMAL use strings too, so their TypeScript annotations should reflect that policy. Explicit `mapWith(Number)`, numeric-mode columns and Number-based aggregate helpers still convert to a number. Relational SQL extras with unknown result types and numbers embedded in JSON require explicit casts, since their serialization cannot recover precision. Third-party Arrow providers control their own output conversion.
 
 For a single expression, cast to `VARCHAR` in SQL:
 
@@ -93,6 +93,10 @@ const rows = await db.execute(sql`
 ## Join compatibility
 
 Raw SQL join expressions pass through without guessing which table owns an unqualified column. Builder selections retain qualified fields. Existing applications that relied on the old heuristic can opt in with `qualifyRawJoinColumns: true`, but explicitly qualifying ambiguous references is more reliable. For nullable joined objects, select a non-null key alongside nullable fields so a matched row whose selected values are all null can be distinguished from an unmatched row.
+
+## Limits in Subqueries
+
+DuckDB rejects a bound `LIMIT` or `OFFSET` in a correlated subquery. The driver writes the count as a number in any select that is part of another query, such as `exists()`, a scalar field or a lateral join. The outermost query keeps its `$n` parameters. A `sql.placeholder()` count must be a non-negative integer.
 
 ## JSON Columns
 

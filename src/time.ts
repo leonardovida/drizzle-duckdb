@@ -6,8 +6,13 @@ export const TIMESTAMP_INFINITY_MICROS = 9_223_372_036_854_775_807n;
  * A JS Date keeps milliseconds, but DuckDB timestamps carry microseconds. The
  * client records the digits it drops for each Date it reads, so string mode
  * columns can print the stored value exactly.
+ *
+ * The main entry point and `/helpers` are separate bundles, each with its own
+ * copy of this module. The client and the columns must still see one map.
  */
-const droppedMicros = new WeakMap<Date, number>();
+const DROPPED_MICROS = Symbol.for('drizzle-duckdb:dropped-micros');
+const shared = globalThis as { [DROPPED_MICROS]?: WeakMap<Date, number> };
+const droppedMicros = (shared[DROPPED_MICROS] ??= new WeakMap());
 
 export function rememberDroppedMicros(date: Date, micros: number): void {
   droppedMicros.set(date, micros);
@@ -23,6 +28,10 @@ export function dateToMicros(date: Date): bigint {
   return (
     BigInt(date.getTime()) * 1000n + BigInt(dateSubMillisecondMicros(date))
   );
+}
+
+function twoDigits(value: number): string {
+  return value < 10 ? `0${value}` : String(value);
 }
 
 function pad(value: bigint, length: number): string {
@@ -41,14 +50,27 @@ export function timeFromMicros(value: bigint): string {
     return date.toISOString().split('T')[1]!.replace('Z', '');
   }
 
-  const hours = value / 3_600_000_000n;
-  const minutes = (value / 60_000_000n) % 60n;
-  const seconds = (value / 1_000_000n) % 60n;
-  const micros = value % 1_000_000n;
-  const fraction =
-    micros % 1000n === 0n ? pad(micros / 1000n, 3) : pad(micros, 6);
+  // A day of microseconds is a safe integer, and number arithmetic is faster.
+  const time = Number(value);
+  const micros = time % 1_000_000;
+  const seconds = (time - micros) / 1_000_000;
+  const digits = String(1_000_000 + micros);
+  const fraction = micros % 1000 === 0 ? digits.slice(1, 4) : digits.slice(1);
 
-  return `${pad(hours, 2)}:${pad(minutes, 2)}:${pad(seconds, 2)}.${fraction}`;
+  return `${twoDigits(Math.floor(seconds / 3600))}:${twoDigits(
+    Math.floor(seconds / 60) % 60
+  )}:${twoDigits(seconds % 60)}.${fraction}`;
+}
+
+/** Format a TIMETZ the way DuckDB prints it, for example 12:00:00.5-02. */
+export function timeTzToString(micros: bigint, offsetSeconds: number): string {
+  // timeFromMicros() always prints a fraction, so this cannot trim seconds.
+  const time = timeFromMicros(micros).replace(/\.?0+$/, '');
+  const abs = Math.abs(offsetSeconds);
+  const parts = [Math.floor(abs / 3600), Math.floor(abs / 60) % 60, abs % 60];
+  while (parts.length > 1 && parts.at(-1) === 0) parts.pop();
+  const offset = parts.map((part) => String(part).padStart(2, '0')).join(':');
+  return `${time}${offsetSeconds < 0 ? '-' : '+'}${offset}`;
 }
 
 const TIMESTAMP_STRING_PATTERN =

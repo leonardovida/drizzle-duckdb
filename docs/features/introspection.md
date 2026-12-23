@@ -19,7 +19,7 @@ bunx duckdb-introspect --url ./my-database.duckdb --out ./drizzle/schema.ts
 
 | Option                                | Description                                                                                                                        | Default                             |
 | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| `--url`                               | DuckDB database path (`:memory:`, `./file.duckdb`, `md:`). A local file must already exist                                         | Required                            |
+| `--url`                               | DuckDB database path (`:memory:`, `./file.duckdb`, `md:`). A local file must already exist and is opened read-only                 | Required                            |
 | `--database`, `--db`                  | Database/catalog to introspect                                                                                                     | Current database                    |
 | `--all-databases`                     | Introspect all attached databases                                                                                                  | `false`                             |
 | `--schema`, `--schemas`               | Comma-separated schema names, such as `--schema main,analytics`. Repeatable, and repeated values are merged                        | All non-system schemas              |

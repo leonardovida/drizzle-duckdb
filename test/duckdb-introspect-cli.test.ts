@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   CliUsageError,
   isLocalDatabasePath,
@@ -11,7 +11,42 @@ import {
 } from '../src/bin/duckdb-introspect-args.ts';
 import { closeDuckDbInstance } from '../src/client.ts';
 
-const binPath = path.join(process.cwd(), 'src/bin/duckdb-introspect.ts');
+// Bundled like the published binary and run on Node, which its shebang names.
+// Inside the repository, so that Node finds the external packages.
+const tmpRoot = path.join(process.cwd(), 'test/.tmp');
+let binDir: string;
+let binPath: string;
+
+beforeAll(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  binDir = fs.mkdtempSync(path.join(tmpRoot, 'introspect-cli-'));
+  binPath = path.join(binDir, 'duckdb-introspect.mjs');
+  execFileSync(
+    'bun',
+    [
+      'build',
+      './src/bin/duckdb-introspect.ts',
+      '--target=node',
+      '--packages=external',
+      `--outfile=${binPath}`,
+    ],
+    { stdio: 'pipe', timeout: 20_000 }
+  );
+}, 30_000);
+
+afterAll(() => {
+  fs.rmSync(binDir, { recursive: true, force: true });
+});
+
+/** The time limit turns a process that hangs into a failed test. */
+function runCli(cwd: string, args: string[]) {
+  return spawnSync('node', [binPath, ...args], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 20_000,
+    killSignal: 'SIGKILL',
+  });
+}
 
 describe('duckdb-introspect parseArgs', () => {
   test('parses value and boolean flags', () => {
@@ -262,16 +297,35 @@ describe('duckdb-introspect binary targets', () => {
 
   function run(...args: string[]) {
     fs.writeFileSync(path.join(cwd, 'schema.ts'), handWritten);
-    const result = spawnSync(
-      'bun',
-      [binPath, '--url', 'app.duckdb', '--out', 'schema.ts', ...args],
-      { cwd, encoding: 'utf8' }
-    );
+    const result = runCli(cwd, [
+      '--url',
+      'app.duckdb',
+      '--out',
+      'schema.ts',
+      ...args,
+    ]);
     return {
       ...result,
       schemaTs: fs.readFileSync(path.join(cwd, 'schema.ts'), 'utf8'),
     };
   }
+
+  test('reads a write-protected database while another process reads it', async () => {
+    const file = path.join(cwd, 'app.duckdb');
+    fs.chmodSync(file, 0o444);
+    const reader = await DuckDBInstance.create(file, {
+      access_mode: 'READ_ONLY',
+    });
+    try {
+      const result = run();
+      expect(result.stderr).toBe('');
+      expect(result.status).toBe(0);
+      expect(result.schemaTs).toContain('pgSchema("main")');
+    } finally {
+      await closeDuckDbInstance(reader);
+      fs.chmodSync(file, 0o644);
+    }
+  }, 30_000);
 
   test('fails without writing when the database does not exist', () => {
     const result = run('--database', 'app_typo');
@@ -379,10 +433,7 @@ describe('duckdb-introspect binary', () => {
   test('exits with code 2 on usage errors without opening a database', () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'duckdb-introspect-'));
     try {
-      const result = spawnSync('bun', [binPath, '--url', '--out', 'x.ts'], {
-        cwd,
-        encoding: 'utf8',
-      });
+      const result = runCli(cwd, ['--url', '--out', 'x.ts']);
       expect(result.status).toBe(2);
       expect(result.stderr).toContain('Missing value for --url');
       expect(fs.readdirSync(cwd)).toEqual([]);

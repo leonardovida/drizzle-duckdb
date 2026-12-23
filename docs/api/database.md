@@ -116,20 +116,23 @@ const count = await db.appendRows(usersTable, [
   { name: 'Bob', email: 'bob@example.com' },
 ]);
 
-// All or nothing
-await db.transaction((tx) => tx.appendRows(usersTable, rows));
+// Together with other writes
+await db.transaction(async (tx) => {
+  await tx.delete(usersTable);
+  await tx.appendRows(usersTable, rows);
+});
 ```
 
-| Behavior          | `insert()`          | `appendRows()`                                |
-| ----------------- | ------------------- | --------------------------------------------- |
-| Missing keys      | Column default      | Column default                                |
-| `RETURNING`       | Yes                 | No                                            |
-| `ON CONFLICT`     | Yes                 | No                                            |
-| SQL values        | Yes                 | No. Throws and names the column               |
-| Struct and union  | Yes                 | No. Also empty lists and lists of objects     |
-| Generated columns | Yes                 | No                                            |
-| On failure        | Nothing is inserted | Earlier rows may remain outside a transaction |
-| pg_duckdb clients | Yes                 | No                                            |
+| Behavior          | `insert()`          | `appendRows()`                                          |
+| ----------------- | ------------------- | ------------------------------------------------------- |
+| Missing keys      | Column default      | Column default                                          |
+| `RETURNING`       | Yes                 | No                                                      |
+| `ON CONFLICT`     | Yes                 | No                                                      |
+| SQL values        | Yes                 | No. Throws and names the column                         |
+| Struct and union  | Yes                 | No. Also empty `duckDbList` values and lists of objects |
+| Generated columns | Yes                 | No                                                      |
+| On failure        | Nothing is inserted | Nothing is appended                                     |
+| pg_duckdb clients | Yes                 | No                                                      |
 
 ### update()
 

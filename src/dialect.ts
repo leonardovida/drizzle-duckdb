@@ -17,6 +17,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import {
   Column,
+  Param,
   sql,
   SQL,
   Subquery,
@@ -32,6 +33,13 @@ import {
 
 import { normalizeMigrationConfig } from './migration-config.ts';
 import { transformSQL } from './sql/ast-transformer.ts';
+import { inlineCount } from './sql/inline-count.ts';
+import { castParams } from './sql/cast-params.ts';
+import {
+  arrayItemColumn,
+  arraySuffix,
+  pgArrayItemType,
+} from './array-types.ts';
 import type { RelationalSelectionItem } from './sql/result-mapper.ts';
 
 const enum SavepointSupport {
@@ -76,6 +84,34 @@ export function relationalSelectionOf(
  */
 export const DUCKDB_ARRAY_COLUMN_TYPING =
   'duckdb:array' as unknown as QueryTypingsValue;
+
+/** Array typings end in the type to cast the param to, if it needs one. */
+export function isArrayTyping(typing: QueryTypingsValue | undefined): boolean {
+  return typing?.startsWith(DUCKDB_ARRAY_COLUMN_TYPING) ?? false;
+}
+
+function arrayColumnTyping(column: Column): QueryTypingsValue {
+  const itemType = pgArrayItemType(column);
+  return (
+    itemType
+      ? `${DUCKDB_ARRAY_COLUMN_TYPING}:${itemType}${arraySuffix(column)}`
+      : DUCKDB_ARRAY_COLUMN_TYPING
+  ) as QueryTypingsValue;
+}
+
+/** The type to cast a built param to, from its typing or its placeholder. */
+function paramCastType(
+  param: unknown,
+  typing: QueryTypingsValue | undefined
+): string | undefined {
+  const array =
+    is(param, Param) && is(param.encoder, PgArray)
+      ? arrayColumnTyping(param.encoder)
+      : typing;
+  return isArrayTyping(array)
+    ? array!.slice(DUCKDB_ARRAY_COLUMN_TYPING.length + 1) || undefined
+    : undefined;
+}
 
 const MIGRATION_CONFLICT_MAX_ATTEMPTS = 10;
 const MIGRATION_RETRY_BASE_DELAY_MS = 20;
@@ -199,10 +235,11 @@ function rewriteRelationalJsonChunks(
             }
             // JSON numbers are doubles, which round 64-bit integers past
             // 2^53. bigint columns in 'bigint' mode read exact text instead.
-            if (EXACT_BIGINT_COLUMN_TYPES.has(item.columnType)) {
-              return sql`cast(${item} as VARCHAR)`;
+            const { columnType } = arrayItemColumn(item);
+            if (EXACT_BIGINT_COLUMN_TYPES.has(columnType)) {
+              return sql`cast(${item} as ${sql.raw(`VARCHAR${arraySuffix(item)}`)})`;
             }
-            if (!exactDecimals && !item.columnType.startsWith('PgNumeric')) {
+            if (!exactDecimals && !columnType.startsWith('PgNumeric')) {
               return item;
             }
             const originalType = item.getSQLType();
@@ -214,12 +251,8 @@ function rewriteRelationalJsonChunks(
           next.queryChunks.splice(0, next.queryChunks.length, ...fields);
         }
         chunks[index] = new StringChunk(replacement);
-      } else if (
-        value !== undefined &&
-        RELATIONAL_LIMIT_CHUNKS.has(value) &&
-        Number.isSafeInteger(next)
-      ) {
-        chunks[index + 1] = new StringChunk(String(next));
+      } else if (value !== undefined && RELATIONAL_LIMIT_CHUNKS.has(value)) {
+        chunks[index + 1] = inlineCount(next, value.trim()) as SQLChunk;
       }
     } else if (Array.isArray(chunk)) {
       rewriteRelationalJsonChunks(chunk, exactDecimals);
@@ -233,6 +266,38 @@ function rewriteRelationalJsonChunks(
         exactDecimals
       );
     }
+  }
+}
+
+type RelationalSelection = BuildRelationalQueryResult['selection'];
+
+/** Decode an array column item by item. Drizzle also decodes null items. */
+function decodeArrayItems(column: Column, value: unknown): unknown {
+  return is(column, PgArray) && Array.isArray(value)
+    ? value.map((item) =>
+        item === null
+          ? null
+          : decodeArrayItems(column.baseColumn as Column, item)
+      )
+    : column.mapFromDriverValue(value);
+}
+
+/**
+ * Relational queries decode their rows in Drizzle, which turns the null items
+ * of a numeric array into 'null' and fails on those of a bigint array.
+ */
+function keepNullArrayItems(selection: RelationalSelection): void {
+  for (const item of selection) {
+    const { field } = item;
+    if (is(field, PgArray)) {
+      item.field = new Proxy(field as Column, {
+        get: (column, key, receiver) =>
+          key === 'mapFromDriverValue'
+            ? (value: unknown) => decodeArrayItems(column, value)
+            : Reflect.get(column, key, receiver),
+      });
+    }
+    if (item.selection) keepNullArrayItems(item.selection);
   }
 }
 
@@ -467,7 +532,7 @@ export class DuckDBDialect extends PgDialect {
     if (is(encoder, PgJsonb) || is(encoder, PgJson)) {
       throw new Error(PG_JSON_UNSUPPORTED_MESSAGE);
     } else if (is(encoder, PgArray)) {
-      return DUCKDB_ARRAY_COLUMN_TYPING;
+      return arrayColumnTyping(encoder);
     } else if (is(encoder, PgNumeric)) {
       return 'decimal';
     } else if (is(encoder, PgTime)) {
@@ -495,6 +560,7 @@ export class DuckDBDialect extends PgDialect {
         result.sql.queryChunks,
         this.options.decimalMode === 'string'
       );
+      keepNullArrayItems(result.selection);
       relationalSelections.set(result.sql, result.selection);
     }
     return result;
@@ -514,7 +580,12 @@ export class DuckDBDialect extends PgDialect {
 
     const query = {
       ...result,
-      sql: transformed.sql,
+      sql: castParams(
+        transformed.sql,
+        result.params.map((param, index) =>
+          paramCastType(param, result.typings?.[index])
+        )
+      ),
     };
     const selection = relationalSelections.get(sqlObj);
     if (selection) relationalSelections.set(query, selection);

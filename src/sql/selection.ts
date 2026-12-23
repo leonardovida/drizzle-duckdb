@@ -42,6 +42,17 @@ function mapEntries(
       .map(([key, value]) => {
         const qualified = prefix ? `${prefix}.${key}` : key;
 
+        // A scalar subquery is one value named by its alias. Its fields refer
+        // back to the subquery, so walking them would never end.
+        if (is(value, Subquery)) {
+          return [
+            key,
+            sql`(${value._.sql as SQL})`
+              .mapWith(resolveFieldDecoder(value))
+              .as(value._.alias),
+          ];
+        }
+
         if (fullJoin && is(value, Column)) {
           return [
             key,

@@ -636,3 +636,5 @@ const query = olap(db)
 
 const rows = await query.run();
 ```
+
+Group keys can be expressions, with or without parameters. The query groups by their position in the select list, so an alias can also be the name of a column.

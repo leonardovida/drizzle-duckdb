@@ -167,6 +167,8 @@ const results = await db
   .where(arrayContains(products.tags, ['sale']));
 ```
 
+Items that Drizzle sends as text are cast to the item type, for example `$1::TIMESTAMP[]` for a `timestamp().array()` column. This covers timestamps, dates, times, intervals, UUIDs, INET and `numeric()` with a precision. For a `numeric()` array column declared without a precision, use `duckDbArrayContains()` and the other `duckDbArray*` helpers.
+
 {: .highlight }
 
 > **Recommendation**

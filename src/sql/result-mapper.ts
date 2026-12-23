@@ -2,6 +2,7 @@ import {
   Column,
   SQL,
   StringChunk,
+  Subquery,
   getTableName,
   is,
   sql,
@@ -10,6 +11,7 @@ import {
   type SelectedFieldsOrdered,
 } from 'drizzle-orm';
 import {
+  PgArray,
   PgCustomColumn,
   PgDate,
   PgDateString,
@@ -25,6 +27,7 @@ import {
   dateSubMillisecondMicros,
   intervalToString,
   timeFromMicros,
+  timeTzToString,
 } from '../time.ts';
 
 type SQLInternal<T = unknown> = SQL<T> & {
@@ -108,6 +111,14 @@ export function resolveFieldDecoder(
 
   if (is(field, SQL)) {
     return (field as SQLInternal).decoder;
+  }
+
+  if (is(field, Subquery)) {
+    // A scalar subquery has one field, which decodes its value.
+    const [selected] = Object.values(field._.selectedFields);
+    return selected === undefined
+      ? passthroughDecoder
+      : resolveFieldDecoder(selected);
   }
 
   const fieldSql = getFieldSql(field as SQLCarrier);
@@ -328,7 +339,24 @@ export function normalizeTime(value: unknown): string | unknown {
   if (value instanceof Date) {
     return value.toISOString().split('T')[1]!.replace('Z', '');
   }
+  if (isTimeTzValue(value)) {
+    return timeTzToString(value.micros, value.offset);
+  }
   return value;
+}
+
+/** Nested TIMETZ values. Top-level ones already arrive as DuckDB's text. */
+function isTimeTzValue(
+  value: unknown
+): value is { micros: bigint; offset: number } {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    'offset' in value &&
+    'micros' in value &&
+    typeof value.micros === 'bigint' &&
+    typeof value.offset === 'number'
+  );
 }
 
 /**
@@ -377,6 +405,11 @@ function decodesInet(decoder: DriverValueDecoder<unknown, unknown>): boolean {
 function compileValueNormalizer(
   decoder: DriverValueDecoder<unknown, unknown>
 ): (value: unknown) => unknown {
+  if (is(decoder, PgArray)) {
+    // The items of an array column need what a scalar column does.
+    const item = compileValueNormalizer(decoder.baseColumn as Column);
+    return (value) => (Array.isArray(value) ? value.map(item) : value);
+  }
   const inet = decodesInet(decoder) ? normalizeInet : (value: unknown) => value;
   let normalize: (value: unknown) => unknown = (value) => value;
   if (is(decoder, PgTimestampString)) {
@@ -402,6 +435,15 @@ function compileValueNormalizer(
 function compileValueMapper(
   decoder: DriverValueDecoder<unknown, unknown>
 ): (value: unknown) => unknown {
+  if (is(decoder, PgArray)) {
+    const item = compileValueMapper(decoder.baseColumn as Column);
+    return (value) =>
+      Array.isArray(value)
+        ? value.map(item)
+        : value === null
+          ? null
+          : decoder.mapFromDriverValue(value as unknown[] | string);
+  }
   const normalize = compileValueNormalizer(decoder);
   if (is(decoder, PgTimestamp) || is(decoder, PgDate)) {
     // Dates are final, and infinite values keep DuckDB's text.

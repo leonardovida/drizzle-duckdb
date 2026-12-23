@@ -37,10 +37,10 @@ Rules:
 
 - Row objects use the same keys as `db.insert()`. Missing keys take the column default, including `$defaultFn()` values.
 - There is no `RETURNING` and no `ON CONFLICT`. Use `db.insert()` for those.
-- Values a column sends as SQL cannot be appended: `duckDbStruct` and `duckDbUnion` values, empty lists, and lists or maps that hold objects or Buffers. `appendRows()` throws and names the column.
+- Values a column sends as SQL cannot be appended: `duckDbStruct` and `duckDbUnion` values, empty `duckDbList` values, and lists or maps that hold objects or Buffers. `appendRows()` throws and names the column.
 - Tables with generated columns are not supported.
 - It needs an `@duckdb/node-api` connection or pool. pg_duckdb clients throw.
-- Outside a transaction, a failure can leave earlier rows of the batch in the table. For all or nothing, use `db.transaction((tx) => tx.appendRows(table, rows))`.
+- Either every row is appended or none is. DuckDB's appender writes its buffer every 204,800 rows, so the driver opens a transaction for larger batches unless one is already open. Split a load that is too large for one transaction into several calls.
 
 ## Prepared Statements Are Not Cached
 

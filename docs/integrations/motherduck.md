@@ -337,7 +337,7 @@ const db = await drizzle({
   connection: {
     path: 'md:my_database?attach_mode=single',
     options: {
-      motherduck_token: process.env.MOTHERDUCK_READ_SCALING_TOKEN,
+      motherduck_token: process.env.MOTHERDUCK_READ_SCALING_TOKEN!,
       motherduck_session_name: 'analytics-dashboard',
     },
   },
