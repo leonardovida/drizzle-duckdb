@@ -62,6 +62,12 @@ export function timeFromMicros(value: bigint): string {
   )}:${twoDigits(seconds % 60)}.${fraction}`;
 }
 
+/** Format bigint TIME_NS nanoseconds as HH:MM:SS.nnnnnnnnn. */
+export function timeFromNanos(value: bigint): string {
+  const [clock, fraction] = timeFromMicros(value / 1000n).split('.');
+  return `${clock}.${fraction!.padEnd(6, '0')}${pad(value % 1000n, 3)}`;
+}
+
 /** Format a TIMETZ the way DuckDB prints it, for example 12:00:00.5-02. */
 export function timeTzToString(micros: bigint, offsetSeconds: number): string {
   // timeFromMicros() always prints a fraction, so this cannot trim seconds.
@@ -223,6 +229,21 @@ export function dateStringFromDate(value: Date): string {
   const day = String(value.getUTCDate()).padStart(2, '0');
   const text = `${String(bc ? 1 - year : year).padStart(4, '0')}-${month}-${day}`;
   return bc ? `${text} (BC)` : text;
+}
+
+// What drizzle-orm sends for a Date outside years 1 to 9999: rc.5 an extended
+// ISO string, later versions Postgres text such as 0044-03-15T00:00:00.000Z BC.
+const DRIZZLE_ERA_TEXT =
+  /^(?:([+-]\d{6}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)|(\d{4,6}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2}\.\d{3})Z BC)$/;
+
+/** Rewrite drizzle-orm's text for a far past or future Date as DuckDB text. */
+export function duckDbTimestampText(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const match = DRIZZLE_ERA_TEXT.exec(value);
+  if (!match) return value;
+  const [, iso, bcDay, bcTime] = match;
+  if (iso === undefined) return `${bcDay} (BC) ${bcTime}+00`;
+  return timestampStringFromMicros(dateToMicros(new Date(iso)), true);
 }
 
 function pluralUnit(value: number, unit: string): string {

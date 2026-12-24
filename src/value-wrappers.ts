@@ -678,11 +678,10 @@ export function typedNodeApiParam(
 ): { value: DuckDBValue; type: DuckDBType } | undefined {
   if (typeof value === 'number') {
     // node-api 1.4 binds every integral number as INTEGER and wraps values
-    // outside int32, so 3e9 would be stored as -1294967296.
+    // outside int32, so 3e9 would be stored as -1294967296 and Infinity as 0.
     const type = numberType(value);
     if (type === BIGINT) return { value: BigInt(value), type };
-    if (type === DOUBLE && Number.isInteger(value)) return { value, type };
-    return undefined;
+    return type === DOUBLE ? { value, type } : undefined;
   }
   if (
     value instanceof DuckDBListValue ||
