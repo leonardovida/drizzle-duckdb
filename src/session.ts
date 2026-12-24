@@ -1045,14 +1045,20 @@ export class DuckDBSession<
                 );
               }
             }
-            const plan = columnNames.map((columnName) =>
-              byName.get(columnName)
-            );
+            const plan = columnNames.map((columnName) => {
+              const entry = byName.get(columnName);
+              return (
+                entry && {
+                  ...entry,
+                  encode: this.dialect.paramEncoderOf(entry.column),
+                }
+              );
+            });
             return (rowIndex, columnIndex) => {
               const entry = plan[columnIndex];
               // Columns the Drizzle table does not declare take their default.
               if (!entry) return APPEND_DEFAULT;
-              const { column, key } = entry;
+              const { column, key, encode } = entry;
               const row = rows[rowIndex]!;
               let value = Object.hasOwn(row, key) ? row[key] : undefined;
               if (value === undefined) {
@@ -1081,7 +1087,7 @@ export class DuckDBSession<
                   `appendRows(): column "${column.name}" encodes this value as a SQL literal (a struct, union, variant, or a list of objects or blobs), which the appender cannot take. Use db.insert() for such rows.`
                 );
               }
-              return driverValue;
+              return encode ? encode(driverValue) : driverValue;
             };
           }
         )

@@ -1,5 +1,5 @@
 import { DuckDBInstance } from '@duckdb/node-api';
-import { defineRelations, eq, inArray, sql } from 'drizzle-orm';
+import { and, defineRelations, eq, inArray, sql } from 'drizzle-orm';
 import { date, integer, pgTable, timestamp } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { duckDbDate } from '../src/columns.ts';
@@ -144,6 +144,53 @@ test('string timestamps past 9999 and BC read as text DuckDB takes back', async 
       expect(await db.$count(eras, eq(eras.ts, row.ts!))).toBe(3);
       expect(await db.$count(eras, eq(eras.tz, row.tz!))).toBe(3);
       expect(await db.$count(eras, eq(eras.day, row.day!))).toBe(3);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test('Dates past 9999 and BC can be written to and compared with pg-core columns', async () => {
+  const eras = pgTable('eras', {
+    ts: timestamp('ts'),
+    tz: timestamp('tz', { withTimezone: true }),
+    list: timestamp('list').array(),
+    day: date('day', { mode: 'date' }),
+  });
+  const instance = await DuckDBInstance.create(':memory:');
+  const db = drizzle(await instance.connect());
+  try {
+    await db.execute(sql`create table eras(ts timestamp, tz timestamptz, list timestamp[], day date);
+      set timezone = 'America/New_York'`);
+    for (const iso of [
+      '-000043-03-15T03:04:05.120Z',
+      '0000-02-29T00:00:00.000Z',
+      '+012024-01-02T03:04:05.120Z',
+      '0099-01-02T03:04:05.120Z',
+    ]) {
+      const at = new Date(iso);
+      const day = new Date(iso.replace(/T.*/, 'T00:00:00.000Z'));
+      const row = { ts: at, tz: at, list: [at], day };
+      await db.insert(eras).values(row);
+      await db.insert(eras).values({ ...row, day: at });
+      await db.appendRows(eras, [row]);
+      const match = and(
+        eq(eras.ts, at),
+        eq(eras.tz, at),
+        eq(eras.list, [at]),
+        eq(eras.day, at)
+      );
+      expect(await db.select().from(eras).where(match)).toEqual([
+        row,
+        row,
+        row,
+      ]);
+      const prepared = db
+        .select()
+        .from(eras)
+        .where(eq(eras.ts, sql.placeholder('at')))
+        .prepare('at');
+      expect(await prepared.execute({ at })).toHaveLength(3);
     }
   } finally {
     await db.close();
