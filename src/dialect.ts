@@ -6,7 +6,7 @@ import {
   sql,
   StringChunk,
   type Column,
-  type SQL,
+  SQL,
 } from 'drizzle-orm';
 import {
   makeDefaultRqbMapper,
@@ -312,28 +312,40 @@ function quoteIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+// SQL members that Drizzle's types hide.
 interface InlineRenderer {
+  shouldInlineParams: boolean;
   mapInlineParam(
     value: unknown,
     config: { escapeString(value: string): string }
   ): string;
 }
 
+const drizzleInlineParam = (SQL.prototype as unknown as InlineRenderer)
+  .mapInlineParam;
+
 /**
  * Drizzle inlines a param with its toString(), which drops the brackets of
  * an array, decodes bytes as UTF-8 and prints Infinity as an identifier.
  */
-function withInlineText(query: SQL): SQL {
-  const renderer = Object.create(query) as InlineRenderer;
-  renderer.mapInlineParam = (value, config) => {
+class InlineTextSQL extends SQL {}
+
+(InlineTextSQL.prototype as unknown as InlineRenderer).mapInlineParam =
+  function (value, config) {
     if (typeof value === 'number' && !Number.isFinite(value)) {
       return formatLiteral(value);
     }
     return Array.isArray(value) || value instanceof Uint8Array
       ? config.escapeString(plainText(value))
-      : (query as unknown as InlineRenderer).mapInlineParam(value, config);
+      : drizzleInlineParam.call(this, value, config);
   };
-  return renderer as unknown as SQL;
+
+function withInlineText(query: SQL): SQL {
+  const renderer = new InlineTextSQL(query.queryChunks);
+  (renderer as unknown as InlineRenderer).shouldInlineParams = (
+    query as unknown as InlineRenderer
+  ).shouldInlineParams;
+  return renderer;
 }
 
 export class DuckDBDialect extends PgDialect {
