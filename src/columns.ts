@@ -1114,7 +1114,12 @@ export const duckDbDate = (name: string) =>
       return 'DATE';
     },
     toDriver(value: string | Date) {
-      return value;
+      if (!(value instanceof Date)) return value;
+      if (Number.isNaN(value.getTime())) {
+        throw new Error('Invalid Date parameter: cannot bind an invalid Date');
+      }
+      // A Date binds as a TIMESTAMP, so one with a time would match no day.
+      return dateStringFromDate(value);
     },
     fromDriver(value: string | Date) {
       return value instanceof Date ? dateStringFromDate(value) : value;

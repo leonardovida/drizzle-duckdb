@@ -1,5 +1,5 @@
 import { DuckDBInstance } from '@duckdb/node-api';
-import { sql } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import { date, integer, pgTable, timestamp } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { duckDbDate } from '../src/columns.ts';
@@ -61,6 +61,27 @@ describe('DATE edge values', () => {
         sql`select 'infinity'::date as d, ['-infinity'::date] as l`
       )
     ).toEqual([{ d: 'infinity', l: ['-infinity'] }]);
+  });
+
+  test('duckDbDate() compares and writes a Date as its UTC day', async () => {
+    const day = new Date('2024-02-29T15:30:00Z');
+    const ids = (where: ReturnType<typeof eq>) =>
+      db.select({ id: edges.id }).from(edges).where(where);
+    expect(await ids(eq(edges.duck, day))).toEqual([{ id: 5 }]);
+    expect(await ids(inArray(edges.duck, [day]))).toEqual([{ id: 5 }]);
+    const bc = new Date('-000043-03-15T01:00:00Z');
+    expect(await ids(eq(edges.duck, bc))).toEqual([{ id: 2 }]);
+
+    await db.insert(edges).values({ id: 6, duck: day });
+    await db.appendRows(edges, [{ id: 6, duck: day }]);
+    expect(await ids(eq(edges.duck, '2024-02-29'))).toEqual([
+      { id: 5 },
+      { id: 6 },
+      { id: 6 },
+    ]);
+    await expect(
+      (async () => ids(eq(edges.duck, new Date(Number.NaN))))()
+    ).rejects.toThrow('Invalid Date parameter');
   });
 
   test('timestamps floor to the millisecond inside and outside the fast path', async () => {
