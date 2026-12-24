@@ -58,6 +58,25 @@ describe('values read from nested columns can be written back', () => {
       `{m: map {'a': 1, 'b': null}, e: map {},
         d: map {date '2024-01-02': {a: 1}}, j: map {'k': '{"x":1}'::json}}`,
     ],
+    ...(['DATE', 'TIMESTAMP', 'TIMESTAMPTZ', 'TIMESTAMP_NS'] as const).flatMap(
+      (type) => {
+        const items = `['infinity'::${type}, '2024-01-02'::${type}, null]`;
+        return [
+          [`${type} list with infinity`, duckDbList('x', type), items],
+          [`${type} array with infinity`, duckDbArray('x', type, 3), items],
+          [
+            `nested ${type} list with infinity`,
+            duckDbList('x', `${type}[]`),
+            `[['2024-01-02'::${type}], ['-infinity'::${type}], null]`,
+          ],
+          [
+            `${type} map with infinity`,
+            duckDbMap('x', type),
+            `map {'a': '2024-01-02'::${type}, 'b': 'infinity'::${type}}`,
+          ],
+        ] as [string, unknown, string][];
+      }
+    ),
     [
       'unions in a struct',
       duckDbStruct('x', {
@@ -196,4 +215,16 @@ test('duckDbStruct() compares every field with its declared type', async () => {
   const { l, z, d, t: time } = row!.s!;
   expect(await db.$count(t, eq(t.s, { l, z, d, t: time }))).toBe(1);
   expect(await db.$count(t, eq(t.s, { ...row!.s, d: 1.501 }))).toBe(0);
+});
+
+test('a timestamp list mixing Dates and text keeps instants', async () => {
+  const t = pgTable('t', { x: duckDbList<unknown>('x', 'TIMESTAMPTZ') });
+  await connection.run(
+    `create table t (x timestamptz[]); set timezone = 'America/New_York'`
+  );
+  const row = { x: [new Date('2024-01-02T03:04:05.5Z'), 'infinity'] };
+  await db.insert(t).values(row);
+  await db.appendRows(t, [row]);
+  expect(await db.select().from(t)).toEqual([row, row]);
+  expect(await db.$count(t, eq(t.x, row.x))).toBe(2);
 });
