@@ -147,7 +147,8 @@ function timeItemText(value: unknown): unknown {
   return typeof value === 'bigint' ? timeFromMicros(value) : value;
 }
 
-function plainText(value: unknown): string {
+/** The text DuckDB casts back to the value, for a param sent as a string. */
+export function plainText(value: unknown): string {
   if (isDuckDBWrapper(value))
     return wrapperText(value as AnyDuckDBValueWrapper);
   if (value instanceof Date) return timestampText(value, true);

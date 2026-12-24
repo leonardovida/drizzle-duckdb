@@ -21,7 +21,7 @@ import {
   recordParamKinds,
   type ParamKinds,
 } from './codecs.ts';
-import { stringLiteral } from './columns.ts';
+import { formatLiteral, stringLiteral } from './columns.ts';
 import { normalizeMigrationConfig } from './migration-config.ts';
 import { transformSQL } from './sql/ast-transformer.ts';
 import { inlineCount } from './sql/inline-count.ts';
@@ -33,6 +33,7 @@ import {
   type SelectionFieldEntry,
   type ValueCodec,
 } from './sql/result-mapper.ts';
+import { plainText } from './value-wrappers-core.ts';
 
 const enum SavepointSupport {
   Unknown = 0,
@@ -309,6 +310,30 @@ function finishRelationalChunks(chunks: unknown[]): void {
 
 function quoteIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
+}
+
+interface InlineRenderer {
+  mapInlineParam(
+    value: unknown,
+    config: { escapeString(value: string): string }
+  ): string;
+}
+
+/**
+ * Drizzle inlines a param with its toString(), which drops the brackets of
+ * an array, decodes bytes as UTF-8 and prints Infinity as an identifier.
+ */
+function withInlineText(query: SQL): SQL {
+  const renderer = Object.create(query) as InlineRenderer;
+  renderer.mapInlineParam = (value, config) => {
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      return formatLiteral(value);
+    }
+    return Array.isArray(value) || value instanceof Uint8Array
+      ? config.escapeString(plainText(value))
+      : (query as unknown as InlineRenderer).mapInlineParam(value, config);
+  };
+  return renderer as unknown as SQL;
 }
 
 export class DuckDBDialect extends PgDialect {
@@ -621,7 +646,7 @@ export class DuckDBDialect extends PgDialect {
   ): Query {
     // Let the parent render the SQL, noting which params bind to columns.
     const { result, kinds } = recordParamKinds(() =>
-      super.sqlToQuery(sqlObj, invokeSource)
+      super.sqlToQuery(withInlineText(sqlObj), invokeSource)
     );
 
     // Apply AST-based transformations for DuckDB compatibility

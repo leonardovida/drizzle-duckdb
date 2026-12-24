@@ -1,5 +1,13 @@
 import { DuckDBInstance } from '@duckdb/node-api';
-import { pgTable, text } from 'drizzle-orm/pg-core';
+import {
+  bytea,
+  doublePrecision,
+  integer,
+  pgEnum,
+  pgTable,
+  text,
+  timestamp,
+} from 'drizzle-orm/pg-core';
 import { afterEach, expect, test, vi } from 'vitest';
 import {
   drizzle,
@@ -55,6 +63,45 @@ test('inlined params store what bound params store', async () => {
     expect(bound!.created).toEqual(at);
     expect(inlined).toEqual(bound);
     expect(bound!.raw).toBe("nul \0 it's");
+  } finally {
+    connection.closeSync();
+    instance.closeSync();
+  }
+});
+
+test('inlined pg-core arrays, bytes and infinite numbers match bound ones', async () => {
+  const instance = await DuckDBInstance.create(':memory:');
+  const connection = await instance.connect();
+  try {
+    const db = drizzle(connection);
+    const mood = pgEnum('mood', ['sad', "o'k"]);
+    const items = pgTable('items', {
+      moods: mood('moods').array(),
+      names: text('names').array(),
+      none: integer('none').array(),
+      times: timestamp('times').array(),
+      body: bytea('body'),
+      bodies: bytea('bodies').array(),
+      high: doublePrecision('high'),
+      odd: doublePrecision('odd'),
+    });
+    await connection.run(`create type mood as enum ('sad', 'o''k');
+      create table items (moods mood[], names varchar[], none integer[],
+        times timestamp[], body blob, bodies blob[], high double, odd double)`);
+    const row = {
+      moods: ["o'k" as const, 'sad' as const],
+      names: ["x,'y", '', 'NULL', '[a]'],
+      none: [],
+      times: [new Date('2024-02-03T04:05:06.789Z')],
+      body: Buffer.from([0, 255, 39, 65]),
+      bodies: [Buffer.from([1, 92, 200])],
+      high: -Infinity,
+      odd: NaN,
+    };
+    const insert = db.insert(items).values(row);
+    await insert;
+    await db.execute(insert.getSQL().inlineParams());
+    expect(await db.select().from(items)).toEqual([row, row]);
   } finally {
     connection.closeSync();
     instance.closeSync();
