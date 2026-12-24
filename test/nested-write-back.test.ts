@@ -167,8 +167,8 @@ test('duckDbStruct() compares every field with its declared type', async () => {
   await connection.run(`create table t (s ${t.s.getSQLType()});
     insert into t values ({t: '10:00:00', d: 1.5, z: '2024-01-02 03:04:05.5+00', l: ['10:00:00']})`);
   const [row] = await db.select().from(t);
-  expect(await db.$count(t, eq(t.s, row!.s))).toBe(1);
-  const { l, z, d, t: time } = row!.s;
+  expect(await db.$count(t, eq(t.s, row!.s!))).toBe(1);
+  const { l, z, d, t: time } = row!.s!;
   expect(await db.$count(t, eq(t.s, { l, z, d, t: time }))).toBe(1);
   expect(await db.$count(t, eq(t.s, { ...row!.s, d: 1.501 }))).toBe(0);
 });
