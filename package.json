@@ -26,7 +26,7 @@
     "drizzle-orm": ">=1.0.0-rc.5 <=1.0.0-rc.99 || >=1.0.0 <2.0.0"
   },
   "devDependencies": {
-    "@duckdb/node-api": "2.0.1-r.1",
+    "@duckdb/node-api": "2.0.1-r.2",
     "@types/bun": "1.5.0",
     "@types/node": "26.6.12",
     "@types/semver": "7.8.0",
