@@ -1,38 +1,134 @@
 name: Publish
 
+# Merging a new package.json version to main or 2.x releases it: npm, the tag,
+# the GitHub release and the legacy package. npm trusts this file name, so do
+# not rename it.
 on:
   push:
+    branches: [main, 2.x]
+    paths: [package.json]
     tags: ['v*']
   release:
     types: [published]
+  # Releases the version on the selected branch when it is not out yet.
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Release tag to publish, for example v1.5.5. Must match the package.json version on main.'
-        required: true
-        type: string
       npm_tag:
-        description: 'npm dist-tag to publish under.'
+        description: 'npm dist-tag. auto uses next for prerelease versions and latest for others.'
         required: true
-        default: latest
+        default: auto
         type: choice
         options:
+          - auto
           - latest
           - next
 
 permissions:
-  id-token: write # Required for OIDC
   contents: read
 
 concurrency:
   group: publish
   cancel-in-progress: false
+  queue: max
 
 jobs:
-  publish:
-    # Tags and releases publish their commit. Manual runs publish only from main.
-    if: github.event_name == 'release' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+  plan:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/2.x'
     runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      publish: ${{ steps.plan.outputs.publish }}
+      tag: ${{ steps.plan.outputs.tag }}
+      dist-tag: ${{ steps.plan.outputs.dist-tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check version, tag and registry state
+        id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # GitHub prereleases go to `next`. Versions such as 1.5.4-15 have
+          # shipped as regular releases, so the release flag wins there.
+          DIST_TAG: ${{ github.event_name == 'release' && (github.event.release.prerelease && 'next' || 'latest') || inputs.npm_tag || 'auto' }}
+          PUSHED_TAG: ${{ github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name) || '' }}
+        run: |
+          set -euo pipefail
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          tag="v${version}"
+
+          if [ -n "$PUSHED_TAG" ] && [ "$PUSHED_TAG" != "$tag" ]; then
+            echo "::error::Tag '${PUSHED_TAG}' does not match package.json version '${tag}'."
+            exit 1
+          fi
+
+          # Other package.json changes on a branch do not release.
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -z "$PUSHED_TAG" ]; then
+            previous=$(git show "${BEFORE}:package.json" | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")
+            if [ "$previous" = "$version" ]; then
+              echo "::notice::The version is still ${version}. Nothing to release."
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            if [ "$(git rev-parse "refs/tags/${tag}^{commit}")" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::${tag} already points at another commit. Bump the version to release this one."
+              exit 1
+            fi
+          # GITHUB_TOKEN may only tag a commit whose workflows match the default
+          # branch. Check before npm, where a version cannot be taken back.
+          elif ! git diff --quiet "origin/${DEFAULT_BRANCH}" HEAD -- .github/workflows; then
+            echo "::error::.github/workflows differs from ${DEFAULT_BRANCH}, so GitHub would refuse the tag. Copy the workflows from ${DEFAULT_BRANCH} to this branch, or push ${tag} by hand."
+            exit 1
+          fi
+
+          dist_tag="$DIST_TAG"
+          if [ "$dist_tag" = auto ]; then
+            case "$version" in
+              *-*) dist_tag=next ;;
+              *) dist_tag=latest ;;
+            esac
+          fi
+
+          # Same lookup as `npm view <name>@<version>`, but anonymous and able
+          # to tell "not published" (404) apart from registry errors.
+          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/${name}/${version}")
+          case "$status" in
+            200)
+              echo "::notice::${name}@${version} is already on npm. Skipping publish."
+              publish=false
+              ;;
+            404)
+              echo "Publishing ${name}@${version} with dist-tag '${dist_tag}'."
+              publish=true
+              ;;
+            *)
+              echo "::error::npm registry lookup for ${name}@${version} returned HTTP ${status}."
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "release=true"
+            echo "publish=${publish}"
+            echo "tag=${tag}"
+            echo "dist-tag=${dist_tag}"
+          } >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # Required for OIDC
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,96 +140,86 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false # never use caching in release builds
 
-      - name: Check tag, version and registry state
-        id: guard
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
-          # GitHub prereleases go to `next`. Versions such as 1.5.4-15 have
-          # shipped as regular releases, so the version string is not used.
-          DIST_TAG: ${{ github.event_name == 'release' && (github.event.release.prerelease && 'next' || 'latest') || inputs.npm_tag || (contains(github.ref_name, '-') && 'next' || 'latest') }}
-        run: |
-          set -euo pipefail
-          name=$(node -p "require('./package.json').name")
-          version=$(node -p "require('./package.json').version")
-
-          if [ "$RELEASE_TAG" != "v${version}" ]; then
-            echo "::error::Tag '${RELEASE_TAG}' does not match package.json version 'v${version}'."
-            exit 1
-          fi
-
-          dist_tag="$DIST_TAG"
-          echo "dist-tag=${dist_tag}" >> "$GITHUB_OUTPUT"
-
-          # Same lookup as `npm view <name>@<version>`, but anonymous and able
-          # to tell "not published" (404) apart from registry errors.
-          status=$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/${name}/${version}")
-          case "$status" in
-            200)
-              echo "::notice::${name}@${version} is already on npm. Skipping publish."
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              ;;
-            404)
-              echo "Publishing ${name}@${version} with dist-tag '${dist_tag}'."
-              echo "skip=false" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "::error::npm registry lookup for ${name}@${version} returned HTTP ${status}."
-              exit 1
-              ;;
-          esac
-
       - name: Setup Bun
-        if: steps.guard.outputs.skip != 'true'
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: '1.4.4'
 
       - name: Install dependencies
-        if: steps.guard.outputs.skip != 'true'
         run: bun install --frozen-lockfile
 
       - name: Type check
-        if: steps.guard.outputs.skip != 'true'
         run: bun run typecheck
 
       - name: Run tests
-        if: steps.guard.outputs.skip != 'true'
         run: CI=1 bun run test
 
       - name: Build package
-        if: steps.guard.outputs.skip != 'true'
         run: bun run build
 
       - name: Validate npm pack
-        if: steps.guard.outputs.skip != 'true'
         run: bun run check:package
 
       - name: Publish to npm (@duckdbfan/drizzle-duckdb)
-        if: steps.guard.outputs.skip != 'true'
         env:
-          DIST_TAG: ${{ steps.guard.outputs.dist-tag }}
+          DIST_TAG: ${{ needs.plan.outputs.dist-tag }}
         run: npm publish --access public --tag "$DIST_TAG"
 
-  create-release:
-    name: Create GitHub release after tag publication
-    needs: publish
-    if: github.event_name == 'push'
+  github-release:
+    name: Create the tag and GitHub release
+    needs: [plan, publish]
+    # Also runs when npm already has the version, to finish a partial release.
+    if: ${{ !cancelled() && needs.plan.outputs.release == 'true' && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      actions: write # starts the legacy package workflow
+      contents: write # creates the tag and the release
+      pull-requests: read # reads the notes from the release pull request
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Create release if absent
         env:
+          DIST_TAG: ${{ needs.plan.outputs.dist-tag }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "${RELEASE_TAG} already has a release."
             exit 0
           fi
-          flags=(--verify-tag --generate-notes --title "$RELEASE_TAG")
-          if [[ "$RELEASE_TAG" == *-* ]]; then
+
+          # The notes are the text between these markers in the body of the
+          # pull request that set the version. Without them GitHub writes them.
+          bump=$(git log -1 --format=%H -G'"version":' -- package.json)
+          gh api "repos/${GH_REPO}/commits/${bump}/pulls" --jq '.[0].body // ""' |
+            tr -d '\r' |
+            sed -n '/^<!-- release-notes -->$/,/^<!-- \/release-notes -->$/p' |
+            sed '/^<!-- \/\{0,1\}release-notes -->$/d' > "$RUNNER_TEMP/notes.md"
+
+          flags=(--title "$RELEASE_TAG" --target "$(git rev-parse HEAD)")
+          if grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            flags+=(--notes-file "$RUNNER_TEMP/notes.md")
+          else
+            flags+=(--generate-notes)
+          fi
+          if [ "$DIST_TAG" = next ]; then
             flags+=(--prerelease)
           fi
           gh release create "$RELEASE_TAG" "${flags[@]}"
+
+      # Dispatches are the one event GITHUB_TOKEN may trigger. A separate run
+      # keeps the file name that npm trusts for the legacy package.
+      - name: Publish the legacy package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          DIST_TAG: ${{ needs.plan.outputs.dist-tag }}
+        run: gh workflow run publish-legacy.yml --ref "$RELEASE_TAG" -f npm_tag="$DIST_TAG"

@@ -25,6 +25,11 @@ updates:
       - dependency-name: '@duckdb/node-api'
         update-types: ['version-update:semver-major']
     groups:
+      # These packages pin each other, so separate major updates cannot pass.
+      vitest:
+        patterns:
+          - vitest
+          - '@vitest/*'
       npm-development:
         dependency-type: development
         update-types:
