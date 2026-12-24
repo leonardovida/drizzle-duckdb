@@ -16,9 +16,11 @@ on:
 permissions:
   contents: read
 
+# Pull requests only build. In the shared group, a pull request build would
+# replace a deployment that is still waiting.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('docs-{0}', github.event.pull_request.number) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
