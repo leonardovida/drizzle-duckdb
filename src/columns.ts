@@ -419,28 +419,64 @@ function encodeJsonItems(values: unknown[], elementType: string): unknown[] {
     : values;
 }
 
-function encodeJsonValues(
+/**
+ * node-api binds a list with one item type. Items that do not share one, such
+ * as a Date next to 'infinity', are sent as text for DuckDB to cast.
+ */
+function leafEncoder(
+  leaves: unknown[],
+  leafType: string
+): ((value: unknown) => unknown) | undefined {
+  if (!/^(?:DATE|TIMESTAMP|DATETIME)/i.test(leafType)) return undefined;
+  const mixed =
+    leaves.some((leaf) => leaf instanceof Date) &&
+    leaves.some((leaf) => typeof leaf === 'string');
+  if (!mixed) return undefined;
+  const day = /^DATE$/i.test(leafType);
+  return (value) => {
+    if (!(value instanceof Date) || Number.isNaN(value.getTime())) return value;
+    return day
+      ? dateStringFromDate(value)
+      : timestampStringFromMicros(dateToMicros(value), true);
+  };
+}
+
+/** Items of a list or map as values that bind with the declared item type. */
+function encodeItems(values: unknown[], itemType: string): unknown[] {
+  const leafType = itemType.replace(/(?:\s*\[\d*\])+\s*$/, '').trim();
+  const items = encodeJsonItems(values, itemType);
+  const encode = leafEncoder(items.flat(Infinity), leafType);
+  if (!encode) return items;
+  const map = (value: unknown): unknown =>
+    Array.isArray(value) ? value.map(map) : encode(value);
+  return items.map(map);
+}
+
+function encodeMapValues(
   record: Record<string, unknown>,
   valueType: string
 ): Record<string, unknown> {
-  if (!/\bJSON\b/i.test(valueType)) return record;
+  const values = Object.values(record);
+  const items = encodeItems(values, valueType);
+  if (items === values) return record;
   const encoded: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) {
-    assignOwnProperty(encoded, key, encodeNestedJson(value, valueType));
-  }
+  Object.keys(record).forEach((key, index) =>
+    assignOwnProperty(encoded, key, items[index])
+  );
   return encoded;
 }
 
 /**
- * DuckDB reads text cast to JSON[] as one JSON document, so a list or map of
- * JSON is sent as a typed SQL literal. The appender takes the wrapped value.
+ * Items encoded as text go out as a typed SQL literal: DuckDB reads text cast
+ * to JSON[] as one document, and compares an untyped text list as text. The
+ * appender casts the wrapped value itself.
  */
-function withJsonLiteral<T extends object>(
+function withTypedLiteral<T extends object>(
   wrapped: T,
-  type: string,
+  isEncoded: boolean,
   literal: () => SQL
 ): T | SQL {
-  return /\bJSON\b/i.test(type) ? withAppendValue(literal(), wrapped) : wrapped;
+  return isEncoded ? withAppendValue(literal(), wrapped) : wrapped;
 }
 
 function valueToSqlLiteral(input: unknown, typeHint?: string): SQL {
@@ -540,12 +576,14 @@ export const duckDbList = <TData = unknown>(
       return `${elementType}[]`;
     },
     toDriver(input: TData[]): ListValueWrapper | SQL {
-      const value = encodeJsonItems(input, elementType);
+      const value = encodeItems(input, elementType);
       if (needsLiteral(value)) {
         return buildListLiteral(value, elementType);
       }
-      return withJsonLiteral(wrapList(value, elementType), elementType, () =>
-        buildListLiteral(value, elementType)
+      return withTypedLiteral(
+        wrapList(value, elementType),
+        value !== input,
+        () => buildListLiteral(value, elementType)
       );
     },
     fromDriver(value: unknown[] | string | ListValueWrapper): TData[] {
@@ -568,13 +606,13 @@ export const duckDbArray = <TData = unknown>(
         : `${elementType}[]`;
     },
     toDriver(input: TData[]): ArrayValueWrapper | SQL {
-      const value = encodeJsonItems(input, elementType);
+      const value = encodeItems(input, elementType);
       if (needsLiteral(value)) {
         return buildListLiteral(value, elementType);
       }
-      return withJsonLiteral(
+      return withTypedLiteral(
         wrapArray(value, elementType, fixedLength),
-        elementType,
+        value !== input,
         () => buildListLiteral(value, elementType)
       );
     },
@@ -593,7 +631,8 @@ export const duckDbMap = <TData extends Record<string, any>>(
       return `MAP (${options.keyType ?? 'STRING'}, ${valueType})`;
     },
     toDriver(input: TData) {
-      const value = encodeJsonValues(mapRecord(input), valueType);
+      const record = mapRecord(input);
+      const value = encodeMapValues(record, valueType);
       // An empty map has no items to infer its key and value types from.
       if (
         Object.keys(value).length === 0 ||
@@ -601,7 +640,7 @@ export const duckDbMap = <TData extends Record<string, any>>(
       ) {
         return buildMapLiteral(value, valueType, options.keyType);
       }
-      return withJsonLiteral(wrapMap(value, valueType), valueType, () =>
+      return withTypedLiteral(wrapMap(value, valueType), value !== record, () =>
         buildMapLiteral(value, valueType, options.keyType)
       );
     },
