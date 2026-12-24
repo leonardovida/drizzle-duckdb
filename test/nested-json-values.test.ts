@@ -76,6 +76,12 @@ describe('JSON inside nested columns keeps each document as written', () => {
     const [row] = await db.select().from(t);
     expect(row!.x).toEqual(stored);
 
+    // Inlined params write the same documents.
+    const target = sql.param(value, t.x);
+    await db.execute(
+      sql`insert into ${t} values (3, ${target})`.inlineParams()
+    );
+
     // What was read can be written back and compared.
     await db.insert(t).values({ id: 2, x: row!.x });
     await db.update(t).set({ x: value }).where(eq(t.id, 1));

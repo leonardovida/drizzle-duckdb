@@ -409,6 +409,18 @@ function encodeJsonValues(
   return encoded;
 }
 
+/**
+ * DuckDB reads text cast to JSON[] as one JSON document, so a list or map of
+ * JSON is sent as a typed SQL literal. The appender takes the wrapped value.
+ */
+function withJsonLiteral<T extends object>(
+  wrapped: T,
+  type: string,
+  literal: () => SQL
+): T | SQL {
+  return /\bJSON\b/i.test(type) ? withAppendValue(literal(), wrapped) : wrapped;
+}
+
 function valueToSqlLiteral(input: unknown, typeHint?: string): SQL {
   const value = encodeNestedJson(input, typeHint);
   if (isSQLWrapper(value)) {
@@ -503,7 +515,9 @@ export const duckDbList = <TData = unknown>(
       if (needsLiteral(value)) {
         return buildListLiteral(value, elementType);
       }
-      return wrapList(value, elementType);
+      return withJsonLiteral(wrapList(value, elementType), elementType, () =>
+        buildListLiteral(value, elementType)
+      );
     },
     fromDriver(value: unknown[] | string | ListValueWrapper): TData[] {
       return coerceArrayDriverValue(value);
@@ -529,7 +543,11 @@ export const duckDbArray = <TData = unknown>(
       if (needsLiteral(value)) {
         return buildListLiteral(value, elementType);
       }
-      return wrapArray(value, elementType, fixedLength);
+      return withJsonLiteral(
+        wrapArray(value, elementType, fixedLength),
+        elementType,
+        () => buildListLiteral(value, elementType)
+      );
     },
     fromDriver(value: unknown[] | string | ArrayValueWrapper): TData[] {
       return coerceArrayDriverValue(value);
@@ -554,7 +572,9 @@ export const duckDbMap = <TData extends Record<string, any>>(
       ) {
         return buildMapLiteral(value, valueType, options.keyType);
       }
-      return wrapMap(value, valueType);
+      return withJsonLiteral(wrapMap(value, valueType), valueType, () =>
+        buildMapLiteral(value, valueType, options.keyType)
+      );
     },
     fromDriver(value: TData | MapValueWrapper): TData {
       // node-api's JS converter represents MAP as key/value entries.
