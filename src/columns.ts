@@ -137,7 +137,8 @@ function dateLiteral(value: Date, typeHint: string | undefined): string {
   }
   const naive = isNaiveTimestampType(typeHint);
   const year = value.getUTCFullYear();
-  if (year <= 0 || year > 9999) {
+  // toISOString() drops the microseconds of a Date read from DuckDB.
+  if (year <= 0 || year > 9999 || dateSubMillisecondMicros(value)) {
     const literal = timestampStringFromMicros(dateToMicros(value), !naive);
     return naive ? `TIMESTAMP '${literal}'` : `TIMESTAMPTZ '${literal}'`;
   }
