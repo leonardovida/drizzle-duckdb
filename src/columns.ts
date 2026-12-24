@@ -365,7 +365,51 @@ function nestedTimeString(
   return undefined;
 }
 
-function valueToSqlLiteral(value: unknown, typeHint?: string): SQL {
+function isJsonType(typeHint: string | undefined): boolean {
+  return /^\s*JSON\s*$/i.test(typeHint ?? '');
+}
+
+/**
+ * JSON items of a list, struct or map as JSON text, the form they read back
+ * in. As SQL lists and structs, items would be merged into one shared type.
+ * Strings are JSON text already, as in duckDbJson().
+ */
+function encodeNestedJson(value: unknown, typeHint: string | undefined) {
+  if (value === null || value === undefined || isSQLWrapper(value)) {
+    return value;
+  }
+  if (isJsonType(typeHint)) {
+    if (typeof value === 'string') return value;
+    return typeof value === 'bigint'
+      ? value.toString()
+      : (JSON.stringify(value) ?? null);
+  }
+  const elementType = arrayElementType(typeHint);
+  return elementType && Array.isArray(value)
+    ? encodeJsonItems(value, elementType)
+    : value;
+}
+
+function encodeJsonItems(values: unknown[], elementType: string): unknown[] {
+  return /\bJSON\b/i.test(elementType)
+    ? values.map((value) => encodeNestedJson(value, elementType))
+    : values;
+}
+
+function encodeJsonValues(
+  record: Record<string, unknown>,
+  valueType: string
+): Record<string, unknown> {
+  if (!/\bJSON\b/i.test(valueType)) return record;
+  const encoded: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    assignOwnProperty(encoded, key, encodeNestedJson(value, valueType));
+  }
+  return encoded;
+}
+
+function valueToSqlLiteral(input: unknown, typeHint?: string): SQL {
+  const value = encodeNestedJson(input, typeHint);
   if (Array.isArray(value)) {
     return buildListLiteral(value, arrayElementType(typeHint));
   }
@@ -447,7 +491,8 @@ export const duckDbList = <TData = unknown>(
     dataType() {
       return `${elementType}[]`;
     },
-    toDriver(value: TData[]): ListValueWrapper | SQL {
+    toDriver(input: TData[]): ListValueWrapper | SQL {
+      const value = encodeJsonItems(input, elementType);
       if (needsLiteral(value)) {
         return buildListLiteral(value, elementType);
       }
@@ -472,7 +517,8 @@ export const duckDbArray = <TData = unknown>(
         ? `${elementType}[${fixedLength}]`
         : `${elementType}[]`;
     },
-    toDriver(value: TData[]): ArrayValueWrapper | SQL {
+    toDriver(input: TData[]): ArrayValueWrapper | SQL {
+      const value = encodeJsonItems(input, elementType);
       if (needsLiteral(value)) {
         return buildListLiteral(value, elementType);
       }
@@ -493,7 +539,7 @@ export const duckDbMap = <TData extends Record<string, any>>(
       return `MAP (${options.keyType ?? 'STRING'}, ${valueType})`;
     },
     toDriver(input: TData) {
-      const value = mapRecord(input);
+      const value = encodeJsonValues(mapRecord(input), valueType);
       // An empty map has no items to infer its key and value types from.
       if (
         Object.keys(value).length === 0 ||
