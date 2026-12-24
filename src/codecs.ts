@@ -10,6 +10,7 @@ import { PgJson, PgJsonb } from 'drizzle-orm/pg-core';
 import { resolvePgTypeAlias } from 'drizzle-orm/pg-core/codecs';
 import { sql, type SQLChunk } from 'drizzle-orm/sql/sql';
 import { arraySuffix, pgArrayItemType } from './array-types.ts';
+import { dateStringFromDate } from './time.ts';
 
 export const PG_JSON_UNSUPPORTED_MESSAGE =
   "Pg JSON/JSONB columns are not supported in DuckDB. Replace them with duckDbJson() to use DuckDB's native JSON type.";
@@ -89,7 +90,7 @@ export const duckDbCodecs: Codecs = {
         : value
   ),
   'date:string': decoding((value) =>
-    value instanceof Date ? value.toISOString().slice(0, -14) : value
+    value instanceof Date ? dateStringFromDate(value) : value
   ),
   timestamp: decoding((value) => {
     if (isInfiniteValue(value) || typeof value !== 'string') return value;
