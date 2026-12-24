@@ -8,6 +8,7 @@ import {
   duckDbList,
   duckDbMap,
   duckDbStruct,
+  duckDbUnion,
 } from '../src/index.ts';
 import { normalizeTypeLiteral, parseStructFields } from '../src/introspect.ts';
 
@@ -56,6 +57,30 @@ describe('values read from nested columns can be written back', () => {
       }),
       `{m: map {'a': 1, 'b': null}, e: map {},
         d: map {date '2024-01-02': {a: 1}}, j: map {'k': '{"x":1}'::json}}`,
+    ],
+    [
+      'unions in a struct',
+      duckDbStruct('x', {
+        u: 'UNION(n INTEGER, "a ""b" STRUCT(t TIME))',
+        l: 'UNION(n INTEGER, s VARCHAR)[]',
+      }),
+      `{u: union_value("a ""b" := {t: time '10:00:00'}),
+        l: [union_value(n := 1)::union(n integer, s varchar), union_value(s := 'x'), null]}`,
+    ],
+    [
+      'union list',
+      duckDbList('x', 'UNION(n INTEGER, s VARCHAR)'),
+      `[union_value(n := 1)::union(n integer, s varchar), union_value(s := 'x'), null]`,
+    ],
+    [
+      'union map',
+      duckDbMap('x', 'UNION(n INTEGER, s VARCHAR)'),
+      `map {'a': union_value(n := 1)::union(n integer, s varchar), 'b': union_value(s := 'x')}`,
+    ],
+    [
+      'union in a union',
+      duckDbUnion('x', { u: 'UNION(n INTEGER, s VARCHAR)', i: 'INTEGER' }),
+      `union_value(u := union_value(s := 'x')::union(n integer, s varchar))`,
     ],
     [
       'map list',

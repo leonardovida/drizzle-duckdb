@@ -202,6 +202,28 @@ function parseStructSchema(
   return fields;
 }
 
+function parseUnionMembers(
+  typeHint: string | undefined
+): Record<string, Primitive> | undefined {
+  const match = /^UNION\s*(\(.*\))$/is.exec(typeHint?.trim() ?? '');
+  // Member lists have the same grammar as STRUCT fields.
+  return match ? parseStructSchema(`STRUCT${match[1]}`) : undefined;
+}
+
+function isUnionValue(value: unknown): value is DuckDbUnionValue {
+  return isRecord(value) && typeof value.tag === 'string' && 'value' in value;
+}
+
+function buildUnionLiteral(
+  { tag, value }: DuckDbUnionValue,
+  members: Record<string, string>
+): SQL | undefined {
+  if (!Object.hasOwn(members, tag)) return undefined;
+  const type = members[tag]!;
+  const name = sql.raw(`"${tag.replace(/"/g, '""')}"`);
+  return sql`union_value(${name} := CAST(${valueToSqlLiteral(value, type)} AS ${sql.raw(type)}))`;
+}
+
 function parseMapType(
   typeHint: string | undefined
 ): { keyType: string; valueType: string } | undefined {
@@ -444,6 +466,13 @@ function valueToSqlLiteral(input: unknown, typeHint?: string): SQL {
 
   if (Array.isArray(value)) {
     return buildListLiteral(value, arrayElementType(typeHint));
+  }
+
+  const members = parseUnionMembers(typeHint);
+  if (members && isUnionValue(value)) {
+    const literal = buildUnionLiteral(value, members);
+    // List items need one type, whichever members they hold.
+    if (literal) return sql`${literal}::${sql.raw(typeHint!)}`;
   }
 
   if (isRecord(value)) {
@@ -690,19 +719,13 @@ export const duckDbUnion = <TData extends DuckDbUnionValue = DuckDbUnionValue>(
       return `UNION (${fields.join(', ')})`;
     },
     toDriver(value: TData): SQL {
-      const memberType = Object.hasOwn(members, value.tag)
-        ? members[value.tag]
-        : undefined;
-      if (memberType === undefined) {
+      const literal = buildUnionLiteral(value, members);
+      if (literal === undefined) {
         throw new Error(
           `UNION column "${name}" has no member "${String(value.tag)}". Members: ${Object.keys(members).join(', ')}`
         );
       }
-      const tag = sql.raw(`"${value.tag.replace(/"/g, '""')}"`);
-      return sql`union_value(${tag} := CAST(${valueToSqlLiteral(
-        value.value,
-        memberType
-      )} AS ${sql.raw(memberType)}))`;
+      return literal;
     },
     fromDriver(value: TData): TData {
       return value;
