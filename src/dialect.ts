@@ -31,6 +31,7 @@ import {
   type SQLChunk,
 } from 'drizzle-orm/sql/sql';
 
+import { formatLiteral } from './columns.ts';
 import { normalizeMigrationConfig } from './migration-config.ts';
 import { transformSQL } from './sql/ast-transformer.ts';
 import { inlineCount } from './sql/inline-count.ts';
@@ -41,6 +42,7 @@ import {
   pgArrayItemType,
 } from './array-types.ts';
 import type { RelationalSelectionItem } from './sql/result-mapper.ts';
+import { plainText } from './value-wrappers-core.ts';
 
 const enum SavepointSupport {
   Unknown = 0,
@@ -312,6 +314,42 @@ function decimalStringType(type: string): string {
   );
 }
 
+// SQL members that Drizzle's types hide.
+interface InlineRenderer {
+  shouldInlineParams: boolean;
+  mapInlineParam(
+    value: unknown,
+    config: { escapeString(value: string): string }
+  ): string;
+}
+
+const drizzleInlineParam = (SQL.prototype as unknown as InlineRenderer)
+  .mapInlineParam;
+
+/**
+ * Drizzle inlines a param with its toString(), which drops the brackets of
+ * an array, decodes bytes as UTF-8 and prints Infinity as an identifier.
+ */
+class InlineTextSQL extends SQL {}
+
+(InlineTextSQL.prototype as unknown as InlineRenderer).mapInlineParam =
+  function (value, config) {
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      return formatLiteral(value);
+    }
+    return Array.isArray(value) || value instanceof Uint8Array
+      ? config.escapeString(plainText(value))
+      : drizzleInlineParam.call(this, value, config);
+  };
+
+function withInlineText(query: SQL): SQL {
+  const renderer = new InlineTextSQL(query.queryChunks);
+  (renderer as unknown as InlineRenderer).shouldInlineParams = (
+    query as unknown as InlineRenderer
+  ).shouldInlineParams;
+  return renderer;
+}
+
 export class DuckDBDialect extends PgDialect {
   static readonly [entityKind]: string = 'DuckDBPgDialect';
   // Track savepoint support per-dialect instance to avoid cross-contamination
@@ -566,12 +604,17 @@ export class DuckDBDialect extends PgDialect {
     return result;
   }
 
+  /** The parser stops at a NUL character, so inlined text spells it chr(0). */
+  override escapeString(value: string): string {
+    return formatLiteral(value);
+  }
+
   override sqlToQuery(
     sqlObj: SQL,
     invokeSource?: 'indexes' | undefined
   ): QueryWithTypings {
     // First, let the parent generate the SQL string
-    const result = super.sqlToQuery(sqlObj, invokeSource);
+    const result = super.sqlToQuery(withInlineText(sqlObj), invokeSource);
 
     // Apply AST-based transformations for DuckDB compatibility
     const transformed = transformSQL(result.sql, {

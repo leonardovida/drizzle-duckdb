@@ -1,5 +1,5 @@
 import { DuckDBInstance } from '@duckdb/node-api';
-import { sql } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
 import { date, integer, pgTable, timestamp } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { duckDbDate } from '../src/columns.ts';
@@ -63,6 +63,27 @@ describe('DATE edge values', () => {
     ).toEqual([{ d: 'infinity', l: ['-infinity'] }]);
   });
 
+  test('duckDbDate() compares and writes a Date as its UTC day', async () => {
+    const day = new Date('2024-02-29T15:30:00Z');
+    const ids = (where: ReturnType<typeof eq>) =>
+      db.select({ id: edges.id }).from(edges).where(where);
+    expect(await ids(eq(edges.duck, day))).toEqual([{ id: 5 }]);
+    expect(await ids(inArray(edges.duck, [day]))).toEqual([{ id: 5 }]);
+    const bc = new Date('-000043-03-15T01:00:00Z');
+    expect(await ids(eq(edges.duck, bc))).toEqual([{ id: 2 }]);
+
+    await db.insert(edges).values({ id: 6, duck: day });
+    await db.appendRows(edges, [{ id: 6, duck: day }]);
+    expect(await ids(eq(edges.duck, '2024-02-29'))).toEqual([
+      { id: 5 },
+      { id: 6 },
+      { id: 6 },
+    ]);
+    await expect(
+      (async () => ids(eq(edges.duck, new Date(Number.NaN))))()
+    ).rejects.toThrow('Invalid Date parameter');
+  });
+
   test('timestamps floor to the millisecond inside and outside the fast path', async () => {
     expect((await read(1)).at).toEqual(new Date('1969-12-31T23:59:59.999Z'));
     expect((await read(2)).at).toEqual(new Date('2024-01-01T10:00:00.123Z'));
@@ -74,4 +95,48 @@ describe('DATE edge values', () => {
       )
     ).toEqual([{ text: '1969-12-31 23:59:59.999999' }]);
   });
+});
+
+test('string timestamps past 9999 and BC read as text DuckDB takes back', async () => {
+  const eras = pgTable('eras', {
+    id: integer('id'),
+    ts: timestamp('ts', { mode: 'string' }),
+    tz: timestamp('tz', { mode: 'string', withTimezone: true }),
+    list: timestamp('list', { mode: 'string' }).array(),
+    day: date('day'),
+  });
+  const instance = await DuckDBInstance.create(':memory:');
+  const db = drizzle(await instance.connect());
+  try {
+    await db.execute(sql`create table eras(id integer, ts timestamp, tz timestamptz, list timestamp[], day date);
+      set timezone = 'UTC';
+      insert into eras select row_number() over (), x, x::timestamptz, [x], x::date
+        from unnest([timestamp '12024-01-02 03:04:05.123456', timestamp '0044-03-15 (BC) 03:04:05.5']) t(x)`);
+    const rows = await db.select().from(eras).orderBy(eras.id);
+    expect(rows).toEqual([
+      {
+        id: 1,
+        ts: '12024-01-02 03:04:05.123456',
+        tz: '12024-01-02 03:04:05.123456+00',
+        list: ['12024-01-02 03:04:05.123456'],
+        day: '12024-01-02',
+      },
+      {
+        id: 2,
+        ts: '0044-03-15 (BC) 03:04:05.500',
+        tz: '0044-03-15 (BC) 03:04:05.500+00',
+        list: ['0044-03-15 (BC) 03:04:05.500'],
+        day: '0044-03-15 (BC)',
+      },
+    ]);
+    await db.insert(eras).values(rows);
+    await db.appendRows(eras, rows);
+    for (const row of rows) {
+      expect(await db.$count(eras, eq(eras.ts, row.ts!))).toBe(3);
+      expect(await db.$count(eras, eq(eras.tz, row.tz!))).toBe(3);
+      expect(await db.$count(eras, eq(eras.day, row.day!))).toBe(3);
+    }
+  } finally {
+    await db.close();
+  }
 });

@@ -32,6 +32,7 @@ import {
   timeTzToString,
   parseTimestampString,
   timeFromMicros,
+  timeFromNanos,
   timestampStringFromMicros,
   timestampStringToDateInput,
   utcTimestampString,
@@ -138,9 +139,16 @@ function isNaiveTimestampType(typeHint: string | undefined): boolean {
 function dateLiteral(value: Date, typeHint: string | undefined): string {
   const utc = value.toISOString().replace('T', ' ').replace('Z', '');
   if (/^DATE$/i.test(typeHint?.trim() ?? '')) {
-    return `DATE '${utc.slice(0, 10)}'`;
+    return `DATE '${dateStringFromDate(value)}'`;
   }
-  if (isNaiveTimestampType(typeHint)) {
+  const naive = isNaiveTimestampType(typeHint);
+  const year = value.getUTCFullYear();
+  // toISOString() drops the microseconds of a Date read from DuckDB.
+  if (year <= 0 || year > 9999 || dateSubMillisecondMicros(value)) {
+    const literal = timestampStringFromMicros(dateToMicros(value), !naive);
+    return naive ? `TIMESTAMP '${literal}'` : `TIMESTAMPTZ '${literal}'`;
+  }
+  if (naive) {
     return `TIMESTAMP '${utc}'`;
   }
   return `TIMESTAMPTZ '${utc}+00'`;
@@ -184,6 +192,28 @@ function parseStructSchema(
   }
 
   return fields;
+}
+
+function parseUnionMembers(
+  typeHint: string | undefined
+): Record<string, Primitive> | undefined {
+  const match = /^UNION\s*(\(.*\))$/is.exec(typeHint?.trim() ?? '');
+  // Member lists have the same grammar as STRUCT fields.
+  return match ? parseStructSchema(`STRUCT${match[1]}`) : undefined;
+}
+
+function isUnionValue(value: unknown): value is DuckDbUnionValue {
+  return isRecord(value) && typeof value.tag === 'string' && 'value' in value;
+}
+
+function buildUnionLiteral(
+  { tag, value }: DuckDbUnionValue,
+  members: Record<string, string>
+): SQL | undefined {
+  if (!Object.hasOwn(members, tag)) return undefined;
+  const type = members[tag]!;
+  const name = sql.raw(`"${tag.replace(/"/g, '""')}"`);
+  return sql`union_value(${name} := CAST(${valueToSqlLiteral(value, type)} AS ${sql.raw(type)}))`;
 }
 
 function parseMapType(
@@ -320,8 +350,8 @@ function decimalTypeOf(values: unknown): string {
 }
 
 /**
- * Lists, structs and maps read TIME as bigint microseconds, and TIMETZ and
- * INTERVAL as objects. Returns the text DuckDB casts back to those types.
+ * Lists, structs and maps read TIME as bigint microseconds, TIME_NS as bigint
+ * nanoseconds, BIT as bytes, and TIMETZ and INTERVAL as objects. Returns the text DuckDB casts back to those types.
  */
 function nestedTimeString(
   value: unknown,
@@ -329,11 +359,15 @@ function nestedTimeString(
 ): string | undefined {
   if (!typeHint || value === null) return undefined;
   if (typeof value === 'bigint') {
+    if (/^\s*TIME_NS\s*$/i.test(typeHint)) return timeFromNanos(value);
     return /^\s*TIME(\s+WITHOUT\s+TIME\s+ZONE)?\s*$/i.test(typeHint)
       ? timeFromMicros(value)
       : undefined;
   }
   if (typeof value !== 'object') return undefined;
+  if (value instanceof Uint8Array) {
+    return isBitType(typeHint) ? bitString(value) : undefined;
+  }
   if (/^\s*INTERVAL\s*$/i.test(typeHint) && isIntervalParts(value)) {
     return intervalToString(
       Number(value.months),
@@ -351,11 +385,137 @@ function nestedTimeString(
   return undefined;
 }
 
-function valueToSqlLiteral(value: unknown, typeHint?: string): SQL {
-  if (Array.isArray(value)) {
-    return buildListLiteral(value, arrayElementType(typeHint));
-  }
+function isBitType(typeHint: string): boolean {
+  return /^\s*BIT(STRING)?\s*$/i.test(typeHint);
+}
 
+/**
+ * The bits of a BIT that a list, struct or map reads as bytes: the number of
+ * padding bits, then the bits after that many ones. Undefined for other bytes.
+ */
+function bitString(bytes: Uint8Array): string | undefined {
+  const padding = bytes[0];
+  if (padding === undefined || padding > 7 || bytes.length < 2) {
+    return undefined;
+  }
+  const bits = Array.from(bytes.subarray(1), (byte) =>
+    byte.toString(2).padStart(8, '0')
+  ).join('');
+  return bits.startsWith('1'.repeat(padding)) ? bits.slice(padding) : undefined;
+}
+
+function isJsonType(typeHint: string | undefined): boolean {
+  return /^\s*JSON\s*$/i.test(typeHint ?? '');
+}
+
+/**
+ * JSON items of a list, struct or map as JSON text, the form they read back
+ * in. As SQL lists and structs, items would be merged into one shared type.
+ * Strings are JSON text already, as in duckDbJson().
+ */
+function encodeNestedJson(value: unknown, typeHint: string | undefined) {
+  if (value === null || value === undefined || isSQLWrapper(value)) {
+    return value;
+  }
+  if (isJsonType(typeHint)) {
+    if (typeof value === 'string') return value;
+    return typeof value === 'bigint'
+      ? value.toString()
+      : (JSON.stringify(value) ?? null);
+  }
+  const elementType = arrayElementType(typeHint);
+  return elementType && Array.isArray(value)
+    ? encodeJsonItems(value, elementType)
+    : value;
+}
+
+function encodeJsonItems(values: unknown[], elementType: string): unknown[] {
+  return /\bJSON\b/i.test(elementType)
+    ? values.map((value) => encodeNestedJson(value, elementType))
+    : values;
+}
+
+/**
+ * node-api binds a list with one item type. Items that do not share one, such
+ * as a Date next to 'infinity', are sent as text for DuckDB to cast.
+ */
+function leafEncoder(
+  leaves: unknown[],
+  leafType: string
+): ((value: unknown) => unknown) | undefined {
+  if (/^TIME_NS$/i.test(leafType)) {
+    return leaves.some((leaf) => typeof leaf === 'bigint')
+      ? (value) => (typeof value === 'bigint' ? timeFromNanos(value) : value)
+      : undefined;
+  }
+  if (/^(?:UHUGEINT|BIGNUM|VARINT)$/i.test(leafType)) {
+    // A JS bigint binds as HUGEINT, which holds 127 bits.
+    return leaves.some(
+      (leaf) => typeof leaf === 'bigint' && BigInt.asIntN(128, leaf) !== leaf
+    )
+      ? (value) => (typeof value === 'bigint' ? value.toString() : value)
+      : undefined;
+  }
+  if (isBitType(leafType)) {
+    return leaves.some((leaf) => leaf instanceof Uint8Array)
+      ? (value) =>
+          value instanceof Uint8Array ? (bitString(value) ?? value) : value
+      : undefined;
+  }
+  if (!/^(?:DATE|TIMESTAMP|DATETIME)/i.test(leafType)) return undefined;
+  const mixed =
+    leaves.some((leaf) => leaf instanceof Date) &&
+    leaves.some((leaf) => typeof leaf === 'string');
+  if (!mixed) return undefined;
+  const day = /^DATE$/i.test(leafType);
+  return (value) => {
+    if (!(value instanceof Date) || Number.isNaN(value.getTime())) return value;
+    return day
+      ? dateStringFromDate(value)
+      : timestampStringFromMicros(dateToMicros(value), true);
+  };
+}
+
+/** Items of a list or map as values that bind with the declared item type. */
+function encodeItems(values: unknown[], itemType: string): unknown[] {
+  const leafType = itemType.replace(/(?:\s*\[\d*\])+\s*$/, '').trim();
+  const items = encodeJsonItems(values, itemType);
+  const encode = leafEncoder(items.flat(Infinity), leafType);
+  if (!encode) return items;
+  const map = (value: unknown): unknown =>
+    Array.isArray(value) ? value.map(map) : encode(value);
+  return items.map(map);
+}
+
+function encodeMapValues(
+  record: Record<string, unknown>,
+  valueType: string
+): Record<string, unknown> {
+  const values = Object.values(record);
+  const items = encodeItems(values, valueType);
+  if (items === values) return record;
+  const encoded: Record<string, unknown> = {};
+  Object.keys(record).forEach((key, index) =>
+    assignOwnProperty(encoded, key, items[index])
+  );
+  return encoded;
+}
+
+/**
+ * Items encoded as text go out as a typed SQL literal: DuckDB reads text cast
+ * to JSON[] as one document, and compares an untyped text list as text. The
+ * appender casts the wrapped value itself.
+ */
+function withTypedLiteral<T extends object>(
+  wrapped: T,
+  isEncoded: boolean,
+  literal: () => SQL
+): T | SQL {
+  return isEncoded ? withAppendValue(literal(), wrapped) : wrapped;
+}
+
+function valueToSqlLiteral(input: unknown, typeHint?: string): SQL {
+  const value = encodeNestedJson(input, typeHint);
   if (isSQLWrapper(value)) {
     return sql`${value}`;
   }
@@ -365,12 +525,29 @@ function valueToSqlLiteral(value: unknown, typeHint?: string): SQL {
     return sql.raw(stringLiteral(time));
   }
 
+  // A struct_pack per map would merge every key into one STRUCT type.
+  const mapType = parseMapType(typeHint);
+  if (mapType && value !== null && typeof value === 'object') {
+    return buildMapLiteral(
+      mapRecord(value as Record<string, unknown>),
+      mapType.valueType,
+      mapType.keyType
+    );
+  }
+
+  if (Array.isArray(value)) {
+    return buildListLiteral(value, arrayElementType(typeHint));
+  }
+
+  const members = parseUnionMembers(typeHint);
+  if (members && isUnionValue(value)) {
+    const literal = buildUnionLiteral(value, members);
+    // List items need one type, whichever members they hold.
+    if (literal) return sql`${literal}::${sql.raw(typeHint!)}`;
+  }
+
   if (isRecord(value)) {
-    // A struct_pack per map would merge every key into one STRUCT type.
-    const mapType = parseMapType(typeHint);
-    return mapType
-      ? buildMapLiteral(value, mapType.valueType, mapType.keyType)
-      : buildStructLiteral(value, parseStructSchema(typeHint));
+    return buildStructLiteral(value, parseStructSchema(typeHint));
   }
 
   return sql.raw(formatLiteral(value, typeHint));
@@ -410,7 +587,7 @@ function needsLiteral(value: unknown): boolean {
   if (Array.isArray(value)) {
     return value.length === 0 || value.some(needsLiteral);
   }
-  return isRecord(value) || value instanceof Uint8Array;
+  return isRecord(value) || value instanceof Map || value instanceof Uint8Array;
 }
 
 export const duckDbList = <TData = unknown>(
@@ -424,11 +601,16 @@ export const duckDbList = <TData = unknown>(
     dataType() {
       return `${elementType}[]`;
     },
-    toDriver(value: TData[]): ListValueWrapper | SQL {
+    toDriver(input: TData[]): ListValueWrapper | SQL {
+      const value = encodeItems(input, elementType);
       if (needsLiteral(value)) {
         return buildListLiteral(value, elementType);
       }
-      return wrapList(value, elementType);
+      return withTypedLiteral(
+        wrapList(value, elementType),
+        value !== input,
+        () => buildListLiteral(value, elementType)
+      );
     },
     fromDriver(value: unknown[] | string | ListValueWrapper): TData[] {
       return coerceArrayDriverValue(value);
@@ -449,11 +631,16 @@ export const duckDbArray = <TData = unknown>(
         ? `${elementType}[${fixedLength}]`
         : `${elementType}[]`;
     },
-    toDriver(value: TData[]): ArrayValueWrapper | SQL {
+    toDriver(input: TData[]): ArrayValueWrapper | SQL {
+      const value = encodeItems(input, elementType);
       if (needsLiteral(value)) {
         return buildListLiteral(value, elementType);
       }
-      return wrapArray(value, elementType, fixedLength);
+      return withTypedLiteral(
+        wrapArray(value, elementType, fixedLength),
+        value !== input,
+        () => buildListLiteral(value, elementType)
+      );
     },
     fromDriver(value: unknown[] | string | ArrayValueWrapper): TData[] {
       return coerceArrayDriverValue(value);
@@ -470,7 +657,8 @@ export const duckDbMap = <TData extends Record<string, any>>(
       return `MAP (${options.keyType ?? 'STRING'}, ${valueType})`;
     },
     toDriver(input: TData) {
-      const value = mapRecord(input);
+      const record = mapRecord(input);
+      const value = encodeMapValues(record, valueType);
       // An empty map has no items to infer its key and value types from.
       if (
         Object.keys(value).length === 0 ||
@@ -478,7 +666,9 @@ export const duckDbMap = <TData extends Record<string, any>>(
       ) {
         return buildMapLiteral(value, valueType, options.keyType);
       }
-      return wrapMap(value, valueType);
+      return withTypedLiteral(wrapMap(value, valueType), value !== record, () =>
+        buildMapLiteral(value, valueType, options.keyType)
+      );
     },
     fromDriver(value: TData | MapValueWrapper): TData {
       // node-api's JS converter represents MAP as key/value entries.
@@ -539,19 +729,19 @@ function mapKeyString(key: unknown, keyType: string | undefined): string {
 export const duckDbStruct = <TData extends Record<string, any>>(
   name: string,
   schema: Record<string, DuckDbTypeName<Primitive>>
-) =>
-  customType<{ data: TData; driverData: TData }>({
-    dataType() {
-      const fields = Object.entries(schema).map(
-        ([key, type]) => `"${key.replace(/"/g, '""')}" ${type}`
-      );
-
-      return `STRUCT (${fields.join(', ')})`;
-    },
+) => {
+  const fields = Object.entries(schema).map(
+    ([key, type]) => `"${key.replace(/"/g, '""')}" ${type}`
+  );
+  const structType = `STRUCT (${fields.join(', ')})`;
+  return customType<{ data: TData; driverData: TData }>({
+    dataType: () => structType,
     toDriver(value: TData) {
       // Use SQL literals for structs due to DuckDB type inference issues
       // with nested empty lists
-      return buildStructLiteral(value, schema);
+      // A comparison would otherwise cast the column to the literal's type,
+      // and match TIME or DECIMAL fields by their text.
+      return sql`${buildStructLiteral(value, schema)}::${sql.raw(structType)}`;
     },
     fromDriver(value: TData | string): TData {
       if (typeof value === 'string') {
@@ -564,6 +754,7 @@ export const duckDbStruct = <TData extends Record<string, any>>(
       return value;
     },
   })(name);
+};
 
 /** A UNION value as DuckDB returns it: the member name and its value. */
 export interface DuckDbUnionValue<TTag extends string = string> {
@@ -588,19 +779,13 @@ export const duckDbUnion = <TData extends DuckDbUnionValue = DuckDbUnionValue>(
       return `UNION (${fields.join(', ')})`;
     },
     toDriver(value: TData): SQL {
-      const memberType = Object.hasOwn(members, value.tag)
-        ? members[value.tag]
-        : undefined;
-      if (memberType === undefined) {
+      const literal = buildUnionLiteral(value, members);
+      if (literal === undefined) {
         throw new Error(
           `UNION column "${name}" has no member "${String(value.tag)}". Members: ${Object.keys(members).join(', ')}`
         );
       }
-      const tag = sql.raw(`"${value.tag.replace(/"/g, '""')}"`);
-      return sql`union_value(${tag} := CAST(${valueToSqlLiteral(
-        value.value,
-        memberType
-      )} AS ${sql.raw(memberType)}))`;
+      return literal;
     },
     fromDriver(value: TData): TData {
       return value;
@@ -972,7 +1157,12 @@ export const duckDbDate = (name: string) =>
       return 'DATE';
     },
     toDriver(value: string | Date) {
-      return value;
+      if (!(value instanceof Date)) return value;
+      if (Number.isNaN(value.getTime())) {
+        throw new Error('Invalid Date parameter: cannot bind an invalid Date');
+      }
+      // A Date binds as a TIMESTAMP, so one with a time would match no day.
+      return dateStringFromDate(value);
     },
     fromDriver(value: string | Date) {
       return value instanceof Date ? dateStringFromDate(value) : value;
