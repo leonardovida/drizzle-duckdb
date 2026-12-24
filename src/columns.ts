@@ -28,6 +28,7 @@ import {
   timeTzToString,
   parseTimestampString,
   timeFromMicros,
+  timeFromNanos,
   timestampStringFromMicros,
   timestampStringToDateInput,
   utcTimestampString,
@@ -357,8 +358,8 @@ function decimalTypeOf(values: unknown): string {
 }
 
 /**
- * Lists, structs and maps read TIME as bigint microseconds, and TIMETZ and
- * INTERVAL as objects. Returns the text DuckDB casts back to those types.
+ * Lists, structs and maps read TIME as bigint microseconds, TIME_NS as bigint
+ * nanoseconds, and TIMETZ and INTERVAL as objects. Returns the text DuckDB casts back to those types.
  */
 function nestedTimeString(
   value: unknown,
@@ -366,6 +367,7 @@ function nestedTimeString(
 ): string | undefined {
   if (!typeHint || value === null) return undefined;
   if (typeof value === 'bigint') {
+    if (/^\s*TIME_NS\s*$/i.test(typeHint)) return timeFromNanos(value);
     return /^\s*TIME(\s+WITHOUT\s+TIME\s+ZONE)?\s*$/i.test(typeHint)
       ? timeFromMicros(value)
       : undefined;
@@ -427,6 +429,11 @@ function leafEncoder(
   leaves: unknown[],
   leafType: string
 ): ((value: unknown) => unknown) | undefined {
+  if (/^TIME_NS$/i.test(leafType)) {
+    return leaves.some((leaf) => typeof leaf === 'bigint')
+      ? (value) => (typeof value === 'bigint' ? timeFromNanos(value) : value)
+      : undefined;
+  }
   if (!/^(?:DATE|TIMESTAMP|DATETIME)/i.test(leafType)) return undefined;
   const mixed =
     leaves.some((leaf) => leaf instanceof Date) &&

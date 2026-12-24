@@ -62,6 +62,12 @@ export function timeFromMicros(value: bigint): string {
   )}:${twoDigits(seconds % 60)}.${fraction}`;
 }
 
+/** Format bigint TIME_NS nanoseconds as HH:MM:SS.nnnnnnnnn. */
+export function timeFromNanos(value: bigint): string {
+  const [clock, fraction] = timeFromMicros(value / 1000n).split('.');
+  return `${clock}.${fraction!.padEnd(6, '0')}${pad(value % 1000n, 3)}`;
+}
+
 /** Format a TIMETZ the way DuckDB prints it, for example 12:00:00.5-02. */
 export function timeTzToString(micros: bigint, offsetSeconds: number): string {
   // timeFromMicros() always prints a fraction, so this cannot trim seconds.

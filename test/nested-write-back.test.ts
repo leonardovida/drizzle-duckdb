@@ -228,3 +228,26 @@ test('a timestamp list mixing Dates and text keeps instants', async () => {
   expect(await db.select().from(t)).toEqual([row, row]);
   expect(await db.$count(t, eq(t.x, row.x))).toBe(2);
 });
+
+// Written from the bigint nanoseconds that nested TIME_NS values read as.
+// @duckdb/node-api 1.4 cannot read them, so this compares their text.
+test('nested TIME_NS columns take bigint nanoseconds', async () => {
+  const ns = 86_399_000_456_789n;
+  const cases: [unknown, unknown][] = [
+    [duckDbList('x', 'TIME_NS'), [ns, null]],
+    [duckDbArray('x', 'TIME_NS', 1), [ns]],
+    [duckDbList('x', 'TIME_NS[]'), [[ns], []]],
+    [duckDbMap('x', 'TIME_NS'), { a: ns }],
+    [duckDbStruct('x', { t: 'TIME_NS' }), { t: ns }],
+    [duckDbUnion('x', { t: 'TIME_NS' }), { tag: 't', value: ns }],
+  ];
+  for (const [column, x] of cases) {
+    const t = pgTable('t', { x: column as ReturnType<typeof duckDbList> });
+    await connection.run(`create or replace table t (x ${t.x.getSQLType()})`);
+    await db.insert(t).values({ x: x as unknown[] });
+    const [row] = await db.execute<{ x: string }>(
+      sql`select x::varchar as x from t`
+    );
+    expect(row!.x).toContain('23:59:59.000456789');
+  }
+});
