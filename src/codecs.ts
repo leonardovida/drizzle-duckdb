@@ -10,7 +10,7 @@ import { PgJson, PgJsonb } from 'drizzle-orm/pg-core';
 import { resolvePgTypeAlias } from 'drizzle-orm/pg-core/codecs';
 import { sql, type SQLChunk } from 'drizzle-orm/sql/sql';
 import { arraySuffix, pgArrayItemType } from './array-types.ts';
-import { dateStringFromDate } from './time.ts';
+import { dateStringFromDate, duckDbTimestampText } from './time.ts';
 
 export const PG_JSON_UNSUPPORTED_MESSAGE =
   "Pg JSON/JSONB columns are not supported in DuckDB. Replace them with duckDbJson() to use DuckDB's native JSON type.";
@@ -39,6 +39,16 @@ function decoding(normalize: Normalize): Codec {
     normalizeArray,
     normalizeInJson: normalize,
     normalizeArrayInJson: normalizeArray,
+  };
+}
+
+/** Date and timestamp codecs also encode Dates outside years 1 to 9999. */
+function temporal(normalize: Normalize): Codec {
+  const encodeArray = mapArrayItems(duckDbTimestampText);
+  return {
+    ...decoding(normalize),
+    normalizeParam: duckDbTimestampText,
+    normalizeParamArray: encodeArray,
   };
 }
 
@@ -82,22 +92,24 @@ export const duckDbCodecs: Codecs = {
   numeric: decoding(toText),
   'numeric:number': decoding(toNumber),
   'numeric:bigint': decoding(toBigInt),
-  date: decoding((value) =>
+  date: temporal((value) =>
     isInfiniteValue(value)
       ? value
       : typeof value === 'string'
         ? new Date(value)
         : value
   ),
-  'date:string': decoding((value) =>
+  'date:string': temporal((value) =>
     value instanceof Date ? dateStringFromDate(value) : value
   ),
-  timestamp: decoding((value) => {
+  timestamp: temporal((value) => {
     if (isInfiniteValue(value) || typeof value !== 'string') return value;
     const hasZone = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(value.trim());
     return new Date(hasZone ? value : `${value}+0000`);
   }),
-  timestamptz: decoding((value) =>
+  'timestamp:string': temporal((value) => value),
+  'timestamptz:string': temporal((value) => value),
+  timestamptz: temporal((value) =>
     isInfiniteValue(value)
       ? value
       : typeof value === 'string'

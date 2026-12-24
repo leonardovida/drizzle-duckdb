@@ -1,7 +1,13 @@
 import { entityKind, is } from 'drizzle-orm/entity';
 import type { MigrationConfig, MigrationMeta } from 'drizzle-orm/migrator';
 import { PgDialect } from 'drizzle-orm/pg-core';
-import { commonStringChunks, sql, StringChunk, type SQL } from 'drizzle-orm';
+import {
+  commonStringChunks,
+  sql,
+  StringChunk,
+  type Column,
+  type SQL,
+} from 'drizzle-orm';
 import {
   makeDefaultRqbMapper,
   type BuildRelationalQueryResult,
@@ -590,6 +596,17 @@ export class DuckDBDialect extends PgDialect {
     const result = super.buildRelationalQuery(config);
     finishRelationalChunks(result.sql.queryChunks);
     return result;
+  }
+
+  /**
+   * What the column's codec does to an encoded value before it is bound. The
+   * appender takes values without rendering SQL, so it applies this itself.
+   */
+  paramEncoderOf(column: Column): ((value: unknown) => unknown) | undefined {
+    const normalize = this.codecs.get(column, 'normalizeParam') as
+      ValueCodec | undefined;
+    const { dimensions } = column as Column & { dimensions?: number };
+    return normalize && ((value) => normalize(value, dimensions));
   }
 
   override sqlToQuery(

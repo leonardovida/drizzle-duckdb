@@ -225,6 +225,21 @@ export function dateStringFromDate(value: Date): string {
   return bc ? `${text} (BC)` : text;
 }
 
+// What drizzle-orm sends for a Date outside years 1 to 9999: rc.5 an extended
+// ISO string, later versions Postgres text such as 0044-03-15T00:00:00.000Z BC.
+const DRIZZLE_ERA_TEXT =
+  /^(?:([+-]\d{6}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)|(\d{4,6}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2}\.\d{3})Z BC)$/;
+
+/** Rewrite drizzle-orm's text for a far past or future Date as DuckDB text. */
+export function duckDbTimestampText(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const match = DRIZZLE_ERA_TEXT.exec(value);
+  if (!match) return value;
+  const [, iso, bcDay, bcTime] = match;
+  if (iso === undefined) return `${bcDay} (BC) ${bcTime}+00`;
+  return timestampStringFromMicros(dateToMicros(new Date(iso)), true);
+}
+
 function pluralUnit(value: number, unit: string): string {
   return `${value} ${unit}${Math.abs(value) === 1 ? '' : 's'}`;
 }
