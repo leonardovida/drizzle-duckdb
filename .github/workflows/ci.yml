@@ -1,12 +1,17 @@
 name: CI
 
+# Workflow files are identical on main and 2.x, because GITHUB_TOKEN can only
+# tag a release whose workflows match main. Version differences are expressions
+# on the branch.
 on:
   workflow_dispatch:
   push:
     branches:
+      - main
       - 2.x
   pull_request:
     branches:
+      - main
       - 2.x
 
 permissions:
@@ -35,7 +40,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
           package-manager-cache: false
@@ -81,14 +86,14 @@ jobs:
         include:
           # Both peer floors together, which neither floor job covers alone.
           - node-api: '1.4.4-r.1'
-            drizzle: '0.40.1'
+            drizzle: ${{ (github.base_ref || github.ref_name) == '2.x' && '0.40.1' || '1.0.0-rc.5' }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
@@ -118,7 +123,7 @@ jobs:
             exit 1
           fi
           if [ -n "$DRIZZLE_VERSION" ]; then
-            # drizzle-orm 0.40 does not export ./package.json.
+            # drizzle-orm does not always export ./package.json.
             installed=$(node -p "require('./node_modules/drizzle-orm/package.json').version")
             if [ "$installed" != "$DRIZZLE_VERSION" ]; then
               echo "::error::Expected drizzle-orm ${DRIZZLE_VERSION}, found ${installed}"
@@ -134,11 +139,16 @@ jobs:
         run: CI=1 bun run test -- --testTimeout 60000 --hookTimeout 60000
 
   drizzle-floor:
-    name: Drizzle minimum version contract
+    name: Drizzle contract (${{ matrix.drizzle }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # rc.6 removed the cache module and shortened the prepared query constructor.
+        drizzle: ${{ fromJSON((github.base_ref || github.ref_name) == '2.x' && '["0.40.1"]' || '["1.0.0-rc.5", "1.0.0-rc.6"]') }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
@@ -146,20 +156,20 @@ jobs:
         with:
           bun-version: '1.4.4'
       - run: bun install --frozen-lockfile
-      - run: bun add --dev --no-save drizzle-orm@0.40.1
+      - run: bun add --dev --no-save drizzle-orm@${{ matrix.drizzle }}
       - run: bun run typecheck
       - run: CI=1 bun run test
       - run: bun run build
       - run: bun run check:package
         env:
-          CONSUMER_DRIZZLE_VERSION: '0.40.1'
+          CONSUMER_DRIZZLE_VERSION: ${{ matrix.drizzle }}
 
   runtime-floor:
     name: Packed consumer on minimum Node runtime
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
@@ -168,9 +178,9 @@ jobs:
           bun-version: '1.4.4'
       - run: bun install --frozen-lockfile
       - run: bun run build
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
-          node-version: '18.17.0'
+          node-version: ${{ (github.base_ref || github.ref_name) == '2.x' && '18.17.0' || '22.0.0' }}
           package-manager-cache: false
       - run: bun run check:package
 
@@ -179,7 +189,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
           package-manager-cache: false

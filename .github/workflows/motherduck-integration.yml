@@ -11,10 +11,12 @@ permissions:
   contents: read
 
 # Every run reseeds the shared ci_extension schema in the same MotherDuck
-# account, so runs are serialized instead of cancelled.
+# account, so runs are serialized. Without `queue: max` a third run cancels the
+# one that is waiting, which leaves that pull request with a failed check.
 concurrency:
   group: motherduck-integration
   cancel-in-progress: false
+  queue: max
 
 jobs:
   integration:

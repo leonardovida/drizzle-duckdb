@@ -71,29 +71,41 @@ Exclude snapshots. Check open PRs, merged work and publish runs before starting
 or resuming a release. If an upstream version is already covered, skip it.
 If registry or CI state is unclear, resolve it before publishing. Retain the
 minimum supported peers, test the new peer and port shared fixes to both lines
-where applicable. Review each diff, fix findings, merge after CI passes and
-tag only the reviewed merge. Verify both npm tags, install the new package
+where applicable. Review each diff, fix findings and merge after CI passes.
+Verify both npm tags, install the new package
 and check that the GitHub prerelease flag matches its line.
 
 ### Publish a version
 
 1. Bump `version` in `package.json`.
 2. Run `bun run typecheck`, `bun run test`, `bun run build` and `bun run check:package`.
-3. Commit with a message like `Release v1.3.2` and merge the release PR.
-4. Tag the merged commit as `v1.3.2` and push the tag. This triggers the publish
-   workflow, which creates a GitHub release after publication succeeds.
+3. Open a release PR titled like `Release v1.3.2`. Put the release notes in its
+   description between these two lines. Without them GitHub generates the notes.
 
-Creating a GitHub release from an existing tag also triggers publication.
+   ```html
+   <!-- release-notes -->
+   <!-- /release-notes -->
+   ```
 
-After the stable release is available, publish the same version under
-`@leonardovida-md/drizzle-neo-duckdb`. Check that `2.x` still matches the
-release and skip versions already on npm. Run
-`gh workflow run publish-legacy.yml --ref 2.x` for npm `latest`.
-Verify both installations and include both package names in the release notes.
-For v3 candidates, follow the [separate workflow on main](https://github.com/leonardovida/drizzle-duckdb/blob/main/.github/workflows/publish-legacy.yml).
+4. Merge the PR once CI passes. **Merging publishes the version.**
 
-The publish workflow checks that the tag equals `v` plus the `package.json`
-version and skips versions that are already on npm. Versions with a
-prerelease suffix, such as `1.6.0-1`, publish under the `next` dist-tag.
-Other versions publish under `latest`. For manually created GitHub releases,
-the release's prerelease flag determines the dist-tag.
+The `Publish` workflow runs when `version` changes on `main` or `2.x`. It tests
+and publishes the package, then creates the `v1.3.2` tag and the GitHub release,
+then starts `Publish legacy package` for the same version under
+`@leonardovida-md/drizzle-neo-duckdb`. Both workflows skip a version that is
+already on npm. Other changes to `package.json` do not release.
+
+Versions with a prerelease suffix, such as `1.6.0-1`, publish under the `next`
+dist-tag and other versions under `latest`.
+
+If a run fails, re-run its failed jobs. To release a version that was bumped
+earlier, run the `Publish` workflow by hand on `main` or `2.x`. Pushing a
+`v1.3.2` tag or publishing a GitHub release by hand also works. For a manual
+GitHub release, its prerelease flag determines the dist-tag.
+
+### Keep workflows the same on both branches
+
+GitHub lets the workflow token tag a commit only if its `.github/workflows`
+match the default branch. `Publish` stops before npm when they differ. Port
+every workflow change on `main` to `2.x`, and express version differences as
+conditions on the branch instead of editing one copy.
