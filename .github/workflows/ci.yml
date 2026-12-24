@@ -1,13 +1,18 @@
 name: CI
 
+# Workflow files are identical on main and 2.x, because GITHUB_TOKEN can only
+# tag a release whose workflows match main. Version differences are expressions
+# on the branch.
 on:
   workflow_dispatch:
   push:
     branches:
       - main
+      - 2.x
   pull_request:
     branches:
       - main
+      - 2.x
 
 permissions:
   contents: read
@@ -81,7 +86,7 @@ jobs:
         include:
           # Both peer floors together, which neither floor job covers alone.
           - node-api: '1.4.4-r.1'
-            drizzle: '1.0.0-rc.5'
+            drizzle: ${{ (github.base_ref || github.ref_name) == '2.x' && '0.40.1' || '1.0.0-rc.5' }}
 
     steps:
       - name: Checkout repository
@@ -118,7 +123,7 @@ jobs:
             exit 1
           fi
           if [ -n "$DRIZZLE_VERSION" ]; then
-            # drizzle-orm does not export ./package.json.
+            # drizzle-orm does not always export ./package.json.
             installed=$(node -p "require('./node_modules/drizzle-orm/package.json').version")
             if [ "$installed" != "$DRIZZLE_VERSION" ]; then
               echo "::error::Expected drizzle-orm ${DRIZZLE_VERSION}, found ${installed}"
@@ -140,7 +145,7 @@ jobs:
       fail-fast: false
       matrix:
         # rc.6 removed the cache module and shortened the prepared query constructor.
-        drizzle: ['1.0.0-rc.5', '1.0.0-rc.6']
+        drizzle: ${{ fromJSON((github.base_ref || github.ref_name) == '2.x' && '["0.40.1"]' || '["1.0.0-rc.5", "1.0.0-rc.6"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7.2.0
@@ -175,7 +180,7 @@ jobs:
       - run: bun run build
       - uses: actions/setup-node@v7.2.0
         with:
-          node-version: '22.0.0'
+          node-version: ${{ (github.base_ref || github.ref_name) == '2.x' && '18.17.0' || '22.0.0' }}
           package-manager-cache: false
       - run: bun run check:package
 

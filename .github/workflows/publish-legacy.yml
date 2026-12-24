@@ -1,15 +1,32 @@
 name: Publish legacy package
 
+# The Publish workflow starts this for every release tag. npm trusts this file
+# name for the legacy package, so do not rename it.
 on:
   workflow_dispatch:
+    inputs:
+      npm_tag:
+        description: 'npm dist-tag. auto uses next for prerelease versions and latest for others.'
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - latest
+          - next
 
 permissions:
   contents: read
   id-token: write
 
+concurrency:
+  group: publish-legacy
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/2.x' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -21,23 +38,51 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: '1.4.4'
-      - run: bun install --frozen-lockfile
+      - name: Check registry state
+        id: registry
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/@leonardovida-md/drizzle-neo-duckdb/${version}")
+          case "$status" in
+            200)
+              echo "::notice::${version} is already on npm. Skipping publish."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              ;;
+            404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::npm registry lookup returned HTTP ${status}."
+              exit 1
+              ;;
+          esac
+      - if: steps.registry.outputs.publish == 'true'
+        run: bun install --frozen-lockfile
       - name: Prepare legacy package name and generated imports
+        if: steps.registry.outputs.publish == 'true'
         run: bun run scripts/prepare-legacy-package.ts
-      - run: bun run typecheck
-      - run: CI=1 bun run test
-      - run: bun run build
+      - if: steps.registry.outputs.publish == 'true'
+        run: bun run typecheck
+      - if: steps.registry.outputs.publish == 'true'
+        run: CI=1 bun run test
+      - if: steps.registry.outputs.publish == 'true'
+        run: bun run build
       - name: Test the installed legacy package and its quick starts
+        if: steps.registry.outputs.publish == 'true'
         run: bun run check:package
       - name: Publish legacy package
+        if: steps.registry.outputs.publish == 'true'
         # A prerelease version such as 3.0.0-rc.1 must not become `latest`.
         run: |
           version=$(node -p "require('./package.json').version")
-          case "$version" in
-            *-*) dist_tag=next ;;
-            *) dist_tag=latest ;;
-          esac
+          dist_tag="$DIST_TAG"
+          if [ "$dist_tag" = auto ]; then
+            case "$version" in
+              *-*) dist_tag=next ;;
+              *) dist_tag=latest ;;
+            esac
+          fi
           echo "Publishing ${version} with dist-tag '${dist_tag}'."
           npm publish --access public --tag "$dist_tag"
         env:
+          DIST_TAG: ${{ inputs.npm_tag }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

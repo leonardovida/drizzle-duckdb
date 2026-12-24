@@ -2,10 +2,12 @@ name: Benchmarks
 
 on:
   workflow_dispatch:
+  # The stored benchmark history belongs to main, so 2.x only gates pull
+  # requests against their base.
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, 2.x]
 
 permissions:
   contents: read
@@ -18,6 +20,15 @@ concurrency:
 jobs:
   perf:
     runs-on: ubuntu-latest
+    # An empty version keeps the locked one. 2.x supports two DuckDB lines and
+    # measures both revisions on the same engine.
+    strategy:
+      fail-fast: false
+      matrix:
+        node-api: ${{ fromJSON((github.base_ref || github.ref_name) == '2.x' && '["1.5.6-r.2", "2.0.1-r.1"]' || '[""]') }}
+    env:
+      NODE_API_VERSION: ${{ matrix.node-api }}
+      ARTIFACT_SUFFIX: ${{ matrix.node-api && format('-{0}', matrix.node-api) || '' }}
 
     steps:
       - name: Checkout
@@ -29,7 +40,12 @@ jobs:
           bun-version: '1.4.4'
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        run: |
+          bun install --frozen-lockfile
+          if [ -n "$NODE_API_VERSION" ]; then
+            bun add --dev --no-save "@duckdb/node-api@${NODE_API_VERSION}"
+            test "$(node -p "require('@duckdb/node-api/package.json').version")" = "$NODE_API_VERSION"
+          fi
 
       - name: Restore benchmark history
         id: bench-restore
@@ -55,7 +71,7 @@ jobs:
       - name: Upload raw perf artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: perf-results
+          name: perf-results${{ env.ARTIFACT_SUFFIX }}
           path: |
             action-bench.json
             action-bench.json.meta.json
@@ -112,6 +128,10 @@ jobs:
         working-directory: benchmark-base
         run: |
           bun install --frozen-lockfile
+          if [ -n "$NODE_API_VERSION" ]; then
+            bun add --dev --no-save "@duckdb/node-api@${NODE_API_VERSION}"
+            test "$(node -p "require('@duckdb/node-api/package.json').version")" = "$NODE_API_VERSION"
+          fi
           bun run perf:run -- --gha-output ../base-bench.json
           bun run perf:run -- --gha-output ../base-bench-2.json
 
@@ -123,18 +143,33 @@ jobs:
           bun run perf:run -- --gha-output action-bench-2.json
           mv "$RUNNER_TEMP/benchmark-base" benchmark-base
 
-      - name: Gate regressions beyond measurement uncertainty
+      - name: Compare with the base revision
+        id: compare
         if: github.event_name == 'pull_request'
+        continue-on-error: true
         run: bun run perf:compare -- --threshold 5 --fail-on-regression --allow-new base-bench.json,base-bench-2.json action-bench.json,action-bench-2.json
+
+      # Shared runners sometimes slow one benchmark for a whole round. A real
+      # regression shows up again in an independent second round.
+      - name: Confirm the regression in a second round
+        if: github.event_name == 'pull_request' && steps.compare.outcome == 'failure'
+        run: |
+          (cd benchmark-base && bun run perf:run -- --gha-output ../base-bench-3.json)
+          mv benchmark-base "$RUNNER_TEMP/benchmark-base"
+          bun run perf:run -- --gha-output action-bench-3.json
+          bun run perf:run -- --gha-output action-bench-4.json
+          mv "$RUNNER_TEMP/benchmark-base" benchmark-base
+          (cd benchmark-base && bun run perf:run -- --gha-output ../base-bench-4.json)
+          bun run perf:compare -- --threshold 5 --fail-on-regression --allow-new base-bench-3.json,base-bench-4.json action-bench-3.json,action-bench-4.json
 
       - name: Upload comparison artifacts
         if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@v7
         with:
-          name: perf-base-results
+          name: perf-base-results${{ env.ARTIFACT_SUFFIX }}
           path: |
-            base-bench.json
-            base-bench.json.meta.json
-            base-bench-2.json
-            action-bench-2.json
+            base-bench*.json
+            base-bench*.json.meta.json
+            action-bench-*.json
+            action-bench-*.json.meta.json
             benchmark-base/perf-results/*.json
