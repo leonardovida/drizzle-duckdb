@@ -1,5 +1,5 @@
 import { DuckDBInstance } from '@duckdb/node-api';
-import { pgTable } from 'drizzle-orm/pg-core';
+import { pgTable, text } from 'drizzle-orm/pg-core';
 import { afterEach, expect, test, vi } from 'vitest';
 import {
   drizzle,
@@ -25,11 +25,16 @@ test('inlined params store what bound params store', async () => {
       counts: duckDbMap<Record<string, number>>('counts', 'INTEGER'),
       body: duckDbBlob('body'),
       data: duckDbJson('data'),
+      times: duckDbList<bigint[] | null>('times', 'TIME[]'),
+      starts: duckDbMap<Record<string, bigint | null>>('starts', 'TIME'),
+      zero: duckDbList<number>('zero', 'DOUBLE'),
+      raw: text('raw'),
     });
     await connection.run(`set timezone = 'Asia/Tokyo';
       create table events (created timestamp, zoned timestamptz,
         tags varchar[], nested integer[][], counts map(varchar, integer),
-        body blob, data json)`);
+        body blob, data json, times time[][], starts map(varchar, time),
+        zero double[], raw varchar)`);
     const at = new Date('2024-02-03T04:05:06.789Z');
     const insert = db.insert(events).values({
       created: at,
@@ -39,12 +44,17 @@ test('inlined params store what bound params store', async () => {
       counts: { "it's": 1, 'a=b, c': 2 },
       body: Buffer.from([0, 39, 92, 65]),
       data: { a: "it's", b: [1, null] },
+      times: [[36_000_000_001n], null],
+      starts: { a: 1n, b: null },
+      zero: [-0, 0.5],
+      raw: "nul \0 it's",
     });
     await insert;
     await db.execute(insert.getSQL().inlineParams());
     const [bound, inlined] = await db.select().from(events);
     expect(bound!.created).toEqual(at);
     expect(inlined).toEqual(bound);
+    expect(bound!.raw).toBe("nul \0 it's");
   } finally {
     connection.closeSync();
     instance.closeSync();

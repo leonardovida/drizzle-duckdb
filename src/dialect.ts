@@ -21,6 +21,7 @@ import {
   recordParamKinds,
   type ParamKinds,
 } from './codecs.ts';
+import { stringLiteral } from './columns.ts';
 import { normalizeMigrationConfig } from './migration-config.ts';
 import { transformSQL } from './sql/ast-transformer.ts';
 import { inlineCount } from './sql/inline-count.ts';
@@ -596,6 +597,11 @@ export class DuckDBDialect extends PgDialect {
     const result = super.buildRelationalQuery(config);
     finishRelationalChunks(result.sql.queryChunks);
     return result;
+  }
+
+  /** The parser stops at a NUL character, so inlined text spells it chr(0). */
+  override escapeString(value: string): string {
+    return stringLiteral(value);
   }
 
   /**

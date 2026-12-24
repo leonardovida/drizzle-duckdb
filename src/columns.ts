@@ -306,7 +306,7 @@ export function formatLiteral(value: unknown, typeHint?: string): string {
  * A SQL string literal. DuckDB's parser stops reading the statement at a NUL
  * character, so a string that holds one is spelled with chr(0).
  */
-function stringLiteral(value: string): string {
+export function stringLiteral(value: string): string {
   const quote = (part: string) => `'${part.replace(/'/g, "''")}'`;
   if (!value.includes('\0')) {
     return quote(value);

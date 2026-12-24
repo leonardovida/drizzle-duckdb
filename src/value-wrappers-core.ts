@@ -3,7 +3,11 @@
  * These utilities only tag values; conversion to native bindings lives
  * in value-wrappers.ts to avoid pulling @duckdb/node-api into browsers.
  */
-import { dateToMicros, timestampStringFromMicros } from './time.ts';
+import {
+  dateToMicros,
+  timeFromMicros,
+  timestampStringFromMicros,
+} from './time.ts';
 
 export const DUCKDB_VALUE_MARKER = Symbol.for('drizzle-duckdb:value');
 
@@ -108,10 +112,39 @@ function wrapperText(wrapper: AnyDuckDBValueWrapper): string {
     case 'timestamp':
       return timestampText(wrapper.data, wrapper.withTimezone);
     case 'map':
-      return entriesText(wrapper.data, '=');
+      return entriesText(
+        isTimeType(wrapper.valueType)
+          ? Object.fromEntries(
+              Object.entries(wrapper.data).map(([key, item]) => [
+                key,
+                timeItemText(item),
+              ])
+            )
+          : wrapper.data,
+        '='
+      );
+    case 'list':
+    case 'array':
+      return plainText(
+        isTimeType(wrapper.elementType)
+          ? timeItemText(wrapper.data)
+          : wrapper.data
+      );
     default:
       return plainText(wrapper.data);
   }
+}
+
+function isTimeType(type: string | undefined): boolean {
+  return /^\s*TIME(\s+WITHOUT\s+TIME\s+ZONE)?\s*(\[\d*\]\s*)*$/i.test(
+    type ?? ''
+  );
+}
+
+/** TIME items of a list or map read as bigint microseconds. */
+function timeItemText(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(timeItemText);
+  return typeof value === 'bigint' ? timeFromMicros(value) : value;
 }
 
 function plainText(value: unknown): string {
@@ -128,7 +161,7 @@ function plainText(value: unknown): string {
   if (typeof value === 'object' && value !== null) {
     return entriesText(value as Record<string, unknown>, ': ');
   }
-  return String(value);
+  return Object.is(value, -0) ? '-0' : String(value);
 }
 
 /** Text inside a list, struct or map, where DuckDB reads quotes and escapes. */
