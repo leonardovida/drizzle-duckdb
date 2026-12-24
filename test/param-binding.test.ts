@@ -140,6 +140,14 @@ describe('parameter binding', () => {
     expect(row?.bigs).toEqual([1, 3e9]);
   });
 
+  // node-api 1.4 binds them as the INTEGER 0.
+  test('infinite numbers bind as DOUBLE', async () => {
+    const [row] = await db.execute(
+      sql`select ${Infinity} as high, ${-Infinity} as low, ${NaN}::varchar as odd`
+    );
+    expect(row).toEqual({ high: Infinity, low: -Infinity, odd: 'nan' });
+  });
+
   test('explicit types reach streams and executeArrow', async () => {
     // sql.param keeps the array one parameter instead of a tuple.
     const batches: unknown[] = [];
