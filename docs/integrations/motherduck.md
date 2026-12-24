@@ -218,6 +218,15 @@ The modes are:
 | `box`                                | `{ box: { top, bottom, left, right }, confidence }` for a region of an image                             |
 | `questions`                          | an object with one result per question                                                                   |
 
+Every mode also takes a `model`. MotherDuck runs `jev-latest` by default, a rolling alias for the stable release. Use `jev-preview` for the preview release, or pin `jev-1.14.0` or `jev-1.16.0` to keep behavior fixed. Other names pass through, and MotherDuck rejects the ones it does not know. See [model selection](https://motherduck.com/docs/sql-reference/motherduck-sql-reference/ai-functions/prompt-jev/#model-selection).
+
+```typescript
+const refund = mdPromptJev(sql`message`, {
+  instructions: 'Does this request a refund?',
+  model: 'jev-1.16.0',
+});
+```
+
 ```typescript
 const rows = await db.execute(sql`
   select ${mdPromptJev(sql`message`, {

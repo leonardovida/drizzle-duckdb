@@ -6,9 +6,16 @@ import {
   mdCreateFlight,
   mdCreateFlightFromGitHub,
   mdFlightUsage,
+  mdLinkFlightToGitHub,
+  mdListFlights,
   mdListGitHubInstallations,
+  mdPauseFlightGitHubLink,
+  mdResumeFlightGitHubLink,
+  mdUnlinkFlightFromGitHub,
   mdUpdateFlightFromGitHub,
+  type MotherDuckFlightGitHubLink,
   type MotherDuckFlightGitHubSyncRow,
+  type MotherDuckFlightSummaryRow,
   type MotherDuckFlightUsageRow,
   type MotherDuckFlightVersionRow,
   type MotherDuckFlightVersionSummaryRow,
@@ -68,6 +75,83 @@ test('GitHub sync rejects missing required inputs and blank overrides', () => {
     expect(() => mdUpdateFlightFromGitHub({ flightId, name: blank })).toThrow(
       /name/
     );
+  }
+});
+
+test('linking binds the Flight, its source and only the requested settings', () => {
+  const github = 'acme/data@refs/tags/v1:flights/daily';
+  const link = dialect.sqlToQuery(
+    mdLinkFlightToGitHub({
+      flightId,
+      github,
+      includeConfig: true,
+      includeSchedule: false,
+    })
+  );
+  expect(link.sql).toBe(
+    'md_link_flight_to_github(flight_id = $1, github = $2, include_config = $3, include_schedule = $4)'
+  );
+  expect(link.params).toEqual([flightId, github, true, false]);
+
+  const minimal = dialect.sqlToQuery(
+    mdLinkFlightToGitHub({ flightId: sql`uuid()`, github })
+  );
+  expect(minimal.sql).toBe(
+    'md_link_flight_to_github(flight_id = uuid(), github = $1)'
+  );
+  expect(minimal.params).toEqual([github]);
+});
+
+test.each([
+  [mdPauseFlightGitHubLink, 'md_pause_flight_github_link'],
+  [mdResumeFlightGitHubLink, 'md_resume_flight_github_link'],
+  [mdUnlinkFlightFromGitHub, 'md_unlink_flight_from_github'],
+])('%o takes only a Flight ID', (helper, name) => {
+  const query = dialect.sqlToQuery(helper(flightId));
+  expect(query.sql).toBe(`${name}(flight_id = $1)`);
+  expect(query.params).toEqual([flightId]);
+  expect(() => helper('  ')).toThrow(/ID/);
+});
+
+test('linking rejects missing and blank inputs', () => {
+  // @ts-expect-error A link needs a source, including from JavaScript.
+  expect(() => mdLinkFlightToGitHub({ flightId })).toThrow(/source/);
+  // @ts-expect-error A link needs a Flight.
+  expect(() => mdLinkFlightToGitHub({ github: 'acme/data' })).toThrow(/ID/);
+  expect(() => mdLinkFlightToGitHub({ flightId, github: ' ' })).toThrow(
+    /source/
+  );
+});
+
+test('summary rows decode the link and leave it NULL for unlinked Flights', async () => {
+  const db = await drizzle(':memory:', { pool: false });
+  const link: MotherDuckFlightGitHubLink = {
+    repo_full_name: 'acme/data',
+    ref: 'refs/heads/main',
+    path: '',
+    include_config: true,
+    include_schedule: false,
+    state: 'sync_failed',
+    last_synced_sha: 'abc123',
+    error: 'main.py is missing',
+  };
+  try {
+    await db.execute(sql`create macro md_list_flights() as table
+      select * from (values
+        ('daily', {'repo_full_name': 'acme/data', 'ref': 'refs/heads/main', 'path': '',
+          'include_config': true, 'include_schedule': false, 'state': 'sync_failed',
+          'last_synced_sha': 'abc123', 'error': 'main.py is missing'}),
+        ('manual', null)) flights(flight_name, github_link)`);
+    const rows = await db.execute<MotherDuckFlightSummaryRow>(
+      sql`select * from ${mdListFlights()} order by flight_name`
+    );
+    expect(rows.map((row) => row.github_link)).toEqual([link, null]);
+    const failed = await db.execute(
+      sql`select flight_name from ${mdListFlights()} where github_link.state = 'sync_failed'`
+    );
+    expect(failed).toEqual([{ flight_name: 'daily' }]);
+  } finally {
+    await db.close();
   }
 });
 
