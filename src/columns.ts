@@ -456,6 +456,14 @@ function leafEncoder(
       ? (value) => (typeof value === 'bigint' ? timeFromNanos(value) : value)
       : undefined;
   }
+  if (/^(?:UHUGEINT|BIGNUM|VARINT)$/i.test(leafType)) {
+    // A JS bigint binds as HUGEINT, which holds 127 bits.
+    return leaves.some(
+      (leaf) => typeof leaf === 'bigint' && BigInt.asIntN(128, leaf) !== leaf
+    )
+      ? (value) => (typeof value === 'bigint' ? value.toString() : value)
+      : undefined;
+  }
   if (isBitType(leafType)) {
     return leaves.some((leaf) => leaf instanceof Uint8Array)
       ? (value) =>
