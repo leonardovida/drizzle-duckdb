@@ -47,6 +47,27 @@ describe('values read from nested columns can be written back', () => {
       `[{t: time '10:00:00', i: interval 3 day}]`,
     ],
     [
+      'maps in a struct',
+      duckDbStruct('x', {
+        m: 'MAP(VARCHAR, INTEGER)',
+        e: 'MAP(VARCHAR, INTEGER)',
+        d: 'MAP(DATE, STRUCT(a INTEGER))',
+        j: 'MAP(VARCHAR, JSON)',
+      }),
+      `{m: map {'a': 1, 'b': null}, e: map {},
+        d: map {date '2024-01-02': {a: 1}}, j: map {'k': '{"x":1}'::json}}`,
+    ],
+    [
+      'map list',
+      duckDbList('x', 'MAP(VARCHAR, INTEGER)'),
+      `[map {'a': 1}, null]`,
+    ],
+    [
+      'nested map',
+      duckDbMap('x', 'MAP(VARCHAR, INTEGER)'),
+      `map {'o': map {'a': 1}}`,
+    ],
+    [
       'struct with microseconds',
       duckDbStruct('x', {
         t: 'TIMESTAMP',
@@ -115,4 +136,21 @@ test('type names keep the spaces and line breaks inside quotes', async () => {
   await db.insert(t).values({ s: { o: { 'a\nb': [at] } } });
   const [row] = await db.select().from(t);
   expect(row!.s).toEqual({ o: { 'a\nb': [at] } });
+});
+
+test('a JS Map writes a MAP nested in another column', async () => {
+  const t = pgTable('t', {
+    s: duckDbStruct<{ m: unknown }>('s', { m: 'MAP(VARCHAR, INTEGER)' }),
+    l: duckDbList<unknown>('l', 'MAP(VARCHAR, INTEGER)'),
+    m: duckDbMap<Record<string, unknown>>('m', 'MAP(VARCHAR, INTEGER)'),
+  });
+  await connection.run(
+    `create table t (s ${t.s.getSQLType()}, l ${t.l.getSQLType()}, m ${t.m.getSQLType()})`
+  );
+  const map = new Map([['a', 1]]);
+  await db.insert(t).values({ s: { m: map }, l: [map], m: { o: map } });
+  const entries = [{ key: 'a', value: 1 }];
+  expect(await db.select().from(t)).toEqual([
+    { s: { m: entries }, l: [entries], m: [{ key: 'o', value: entries }] },
+  ]);
 });

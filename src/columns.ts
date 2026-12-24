@@ -411,10 +411,6 @@ function encodeJsonValues(
 
 function valueToSqlLiteral(input: unknown, typeHint?: string): SQL {
   const value = encodeNestedJson(input, typeHint);
-  if (Array.isArray(value)) {
-    return buildListLiteral(value, arrayElementType(typeHint));
-  }
-
   if (isSQLWrapper(value)) {
     return sql`${value}`;
   }
@@ -424,12 +420,22 @@ function valueToSqlLiteral(input: unknown, typeHint?: string): SQL {
     return sql.raw(stringLiteral(time));
   }
 
+  // A struct_pack per map would merge every key into one STRUCT type.
+  const mapType = parseMapType(typeHint);
+  if (mapType && value !== null && typeof value === 'object') {
+    return buildMapLiteral(
+      mapRecord(value as Record<string, unknown>),
+      mapType.valueType,
+      mapType.keyType
+    );
+  }
+
+  if (Array.isArray(value)) {
+    return buildListLiteral(value, arrayElementType(typeHint));
+  }
+
   if (isRecord(value)) {
-    // A struct_pack per map would merge every key into one STRUCT type.
-    const mapType = parseMapType(typeHint);
-    return mapType
-      ? buildMapLiteral(value, mapType.valueType, mapType.keyType)
-      : buildStructLiteral(value, parseStructSchema(typeHint));
+    return buildStructLiteral(value, parseStructSchema(typeHint));
   }
 
   return sql.raw(formatLiteral(value, typeHint));
@@ -478,7 +484,7 @@ function needsLiteral(value: unknown): boolean {
   if (Array.isArray(value)) {
     return value.some(needsLiteral);
   }
-  return isRecord(value) || value instanceof Uint8Array;
+  return isRecord(value) || value instanceof Map || value instanceof Uint8Array;
 }
 
 export const duckDbList = <TData = unknown>(
