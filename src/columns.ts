@@ -640,19 +640,19 @@ function mapKeyString(key: unknown, keyType: string | undefined): string {
 export const duckDbStruct = <TData extends Record<string, any>>(
   name: string,
   schema: Record<string, DuckDbTypeName<Primitive>>
-) =>
-  customType<{ data: TData; driverData: TData }>({
-    dataType() {
-      const fields = Object.entries(schema).map(
-        ([key, type]) => `"${key.replace(/"/g, '""')}" ${type}`
-      );
-
-      return `STRUCT (${fields.join(', ')})`;
-    },
+) => {
+  const fields = Object.entries(schema).map(
+    ([key, type]) => `"${key.replace(/"/g, '""')}" ${type}`
+  );
+  const structType = `STRUCT (${fields.join(', ')})`;
+  return customType<{ data: TData; driverData: TData }>({
+    dataType: () => structType,
     toDriver(value: TData) {
       // Use SQL literals for structs due to DuckDB type inference issues
       // with nested empty lists
-      return buildStructLiteral(value, schema);
+      // A comparison would otherwise cast the column to the literal's type,
+      // and match TIME or DECIMAL fields by their text.
+      return sql`${buildStructLiteral(value, schema)}::${sql.raw(structType)}`;
     },
     fromDriver(value: TData | string): TData {
       if (typeof value === 'string') {
@@ -665,6 +665,7 @@ export const duckDbStruct = <TData extends Record<string, any>>(
       return value;
     },
   })(name);
+};
 
 /** A UNION value as DuckDB returns it: the member name and its value. */
 export interface DuckDbUnionValue<TTag extends string = string> {
