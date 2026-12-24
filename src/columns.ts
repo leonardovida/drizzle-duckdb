@@ -359,7 +359,7 @@ function decimalTypeOf(values: unknown): string {
 
 /**
  * Lists, structs and maps read TIME as bigint microseconds, TIME_NS as bigint
- * nanoseconds, and TIMETZ and INTERVAL as objects. Returns the text DuckDB casts back to those types.
+ * nanoseconds, BIT as bytes, and TIMETZ and INTERVAL as objects. Returns the text DuckDB casts back to those types.
  */
 function nestedTimeString(
   value: unknown,
@@ -373,6 +373,9 @@ function nestedTimeString(
       : undefined;
   }
   if (typeof value !== 'object') return undefined;
+  if (value instanceof Uint8Array) {
+    return isBitType(typeHint) ? bitString(value) : undefined;
+  }
   if (/^\s*INTERVAL\s*$/i.test(typeHint) && isIntervalParts(value)) {
     return intervalToString(
       Number(value.months),
@@ -388,6 +391,25 @@ function nestedTimeString(
     return timeTzToString(BigInt(value.micros as bigint), Number(value.offset));
   }
   return undefined;
+}
+
+function isBitType(typeHint: string): boolean {
+  return /^\s*BIT(STRING)?\s*$/i.test(typeHint);
+}
+
+/**
+ * The bits of a BIT that a list, struct or map reads as bytes: the number of
+ * padding bits, then the bits after that many ones. Undefined for other bytes.
+ */
+function bitString(bytes: Uint8Array): string | undefined {
+  const padding = bytes[0];
+  if (padding === undefined || padding > 7 || bytes.length < 2) {
+    return undefined;
+  }
+  const bits = Array.from(bytes.subarray(1), (byte) =>
+    byte.toString(2).padStart(8, '0')
+  ).join('');
+  return bits.startsWith('1'.repeat(padding)) ? bits.slice(padding) : undefined;
 }
 
 function isJsonType(typeHint: string | undefined): boolean {
@@ -432,6 +454,12 @@ function leafEncoder(
   if (/^TIME_NS$/i.test(leafType)) {
     return leaves.some((leaf) => typeof leaf === 'bigint')
       ? (value) => (typeof value === 'bigint' ? timeFromNanos(value) : value)
+      : undefined;
+  }
+  if (isBitType(leafType)) {
+    return leaves.some((leaf) => leaf instanceof Uint8Array)
+      ? (value) =>
+          value instanceof Uint8Array ? (bitString(value) ?? value) : value
       : undefined;
   }
   if (!/^(?:DATE|TIMESTAMP|DATETIME)/i.test(leafType)) return undefined;

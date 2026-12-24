@@ -251,3 +251,25 @@ test('nested TIME_NS columns take bigint nanoseconds', async () => {
     expect(row!.x).toContain('23:59:59.000456789');
   }
 });
+
+test('nested BIT columns write back the bytes they read as', async () => {
+  const bits = `'10101'::bit`;
+  const cases: [unknown, string][] = [
+    [duckDbList('x', 'BIT'), `[${bits}, '11110000'::bit, null]`],
+    [duckDbArray('x', 'BIT', 1), `[${bits}]`],
+    [duckDbList('x', 'BIT[]'), `[[${bits}], []]`],
+    [duckDbMap('x', 'BIT'), `map {'a': ${bits}}`],
+    [duckDbStruct('x', { b: 'BIT[]' }), `{'b': [${bits}]}`],
+    [duckDbUnion('x', { b: 'BIT' }), `union_value(b := ${bits})`],
+  ];
+  for (const [column, literal] of cases) {
+    const t = pgTable('t', { x: column as ReturnType<typeof duckDbList> });
+    await connection.run(`create or replace table t (x ${t.x.getSQLType()});
+      insert into t select ${literal}`);
+    const [row] = await db.select().from(t);
+    await db.insert(t).values(row!);
+    expect(
+      await db.execute(sql`select distinct x::varchar as x from t`)
+    ).toHaveLength(1);
+  }
+});
