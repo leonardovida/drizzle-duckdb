@@ -273,3 +273,23 @@ test('nested BIT columns write back the bytes they read as', async () => {
     ).toHaveLength(1);
   }
 });
+
+test('lists and maps take integers past the HUGEINT range', async () => {
+  const large = 2n ** 128n - 1n;
+  const cases: [unknown, unknown][] = [
+    [duckDbList('x', 'UHUGEINT'), [large, 1n, null]],
+    [duckDbArray('x', 'UHUGEINT', 1), [large]],
+    [duckDbList('x', 'UHUGEINT[]'), [[large], []]],
+    [duckDbMap('x', 'UHUGEINT', { mode: 'object' }), { a: large }],
+    [duckDbList('x', 'BIGNUM'), [large ** 2n, -(large ** 2n)]],
+  ];
+  for (const [column, x] of cases) {
+    const t = pgTable('t', { x: column as ReturnType<typeof duckDbList> });
+    await connection.run(`create or replace table t (x ${t.x.getSQLType()})`);
+    const row = { x: x as unknown[] };
+    await db.insert(t).values(row);
+    await db.appendRows(t, [row]);
+    expect(await db.select().from(t)).toEqual([row, row]);
+    expect(await db.$count(t, eq(t.x, row.x))).toBe(2);
+  }
+});
