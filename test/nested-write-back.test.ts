@@ -46,6 +46,19 @@ describe('values read from nested columns can be written back', () => {
       duckDbList('x', 'STRUCT(t TIME, i INTERVAL)'),
       `[{t: time '10:00:00', i: interval 3 day}]`,
     ],
+    [
+      'struct with microseconds',
+      duckDbStruct('x', {
+        t: 'TIMESTAMP',
+        z: 'TIMESTAMPTZ',
+        l: 'TIMESTAMP[]',
+        m: 'STRUCT(t TIMESTAMP)[]',
+      }),
+      `{t: timestamp '2024-01-02 03:04:05.123456',
+        z: timestamptz '1969-01-02 03:04:05.123456+00',
+        l: [timestamp '2024-01-02 03:04:05.000001'],
+        m: [{t: timestamp '2024-01-02 03:04:05.999999'}]}`,
+    ],
   ])('%s', async (_, column, literal) => {
     const table = pgTable('t', { x: column as ReturnType<typeof duckDbList> });
     await connection.run(`create table t (x ${table.x.getSQLType()});
