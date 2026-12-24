@@ -2,7 +2,7 @@
   "name": "@duckdbfan/drizzle-duckdb",
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
-  "version": "3.0.0-rc.12",
+  "version": "3.0.0-rc.13",
   "description": "TypeScript driver for Drizzle ORM with DuckDB, MotherDuck and DuckLake. Query Parquet, stream results, bulk load rows and introspect schemas.",
   "type": "module",
   "scripts": {
