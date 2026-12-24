@@ -1,5 +1,5 @@
 import { DuckDBInstance } from '@duckdb/node-api';
-import { eq, inArray, sql } from 'drizzle-orm';
+import { defineRelations, eq, inArray, sql } from 'drizzle-orm';
 import { date, integer, pgTable, timestamp } from 'drizzle-orm/pg-core';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { duckDbDate } from '../src/columns.ts';
@@ -95,4 +95,57 @@ describe('DATE edge values', () => {
       )
     ).toEqual([{ text: '1969-12-31 23:59:59.999999' }]);
   });
+});
+
+test('string timestamps past 9999 and BC read as text DuckDB takes back', async () => {
+  const eras = pgTable('eras', {
+    id: integer('id'),
+    ts: timestamp('ts', { mode: 'string' }),
+    tz: timestamp('tz', { mode: 'string', withTimezone: true }),
+    list: timestamp('list', { mode: 'string' }).array(),
+    day: date('day'),
+  });
+  const instance = await DuckDBInstance.create(':memory:');
+  const relations = defineRelations({ eras }, (r) => ({
+    eras: { same: r.many.eras({ from: r.eras.id, to: r.eras.id }) },
+  }));
+  const db = drizzle(await instance.connect(), { relations });
+  try {
+    await db.execute(sql`create table eras(id integer, ts timestamp, tz timestamptz, list timestamp[], day date);
+      set timezone = 'UTC';
+      insert into eras select row_number() over (), x, x::timestamptz, [x], x::date
+        from unnest([timestamp '12024-01-02 03:04:05.123456', timestamp '0044-03-15 (BC) 03:04:05.5']) t(x)`);
+    const rows = await db.select().from(eras).orderBy(eras.id);
+    expect(rows).toEqual([
+      {
+        id: 1,
+        ts: '12024-01-02 03:04:05.123456',
+        tz: '12024-01-02 03:04:05.123456+00',
+        list: ['12024-01-02 03:04:05.123456'],
+        day: '12024-01-02',
+      },
+      {
+        id: 2,
+        ts: '0044-03-15 (BC) 03:04:05.500',
+        tz: '0044-03-15 (BC) 03:04:05.500+00',
+        list: ['0044-03-15 (BC) 03:04:05.500'],
+        day: '0044-03-15 (BC)',
+      },
+    ]);
+    const nested = await db.query.eras.findMany({
+      with: { same: true },
+      orderBy: { id: 'asc' },
+    });
+    expect(nested.map((row) => row.same)).toEqual(rows.map((row) => [row]));
+
+    await db.insert(eras).values(rows);
+    await db.appendRows(eras, rows);
+    for (const row of rows) {
+      expect(await db.$count(eras, eq(eras.ts, row.ts!))).toBe(3);
+      expect(await db.$count(eras, eq(eras.tz, row.tz!))).toBe(3);
+      expect(await db.$count(eras, eq(eras.day, row.day!))).toBe(3);
+    }
+  } finally {
+    await db.close();
+  }
 });

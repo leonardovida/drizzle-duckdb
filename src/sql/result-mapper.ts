@@ -298,8 +298,10 @@ export function normalizeTimestampString(
     const digits = micros
       ? String(micros).padStart(3, '0').replace(/0+$/, '')
       : '';
-    const iso = value.toISOString().replace('T', ' ').replace('Z', digits);
-    return withTimezone ? `${iso}+00` : iso;
+    // The date part of an extended ISO year, such as +010000, is not SQL.
+    const time = value.toISOString().split('T')[1]!.replace('Z', digits);
+    const text = `${dateStringFromDate(value)} ${time}`;
+    return withTimezone ? `${text}+00` : text;
   }
   if (typeof value === 'string') {
     const normalized = value.replace('T', ' ');
