@@ -18,7 +18,10 @@ import {
   mdListFlightGrantees,
   mdListFlights,
   mdListFlightVersions,
+  mdLinkFlightToGitHub,
   mdListGitHubInstallations,
+  mdPauseFlightGitHubLink,
+  mdResumeFlightGitHubLink,
   mdListGuides,
   mdListGuideGrantees,
   mdListGuideVersions,
@@ -27,6 +30,7 @@ import {
   mdListRolesGrantedToRole,
   mdListRolesGrantedToUser,
   mdSessionRoles,
+  mdUnlinkFlightFromGitHub,
   mdUpdateFlightFromGitHub,
 } from '../src/motherduck.ts';
 import { mdPromptJev } from '../src/jev.ts';
@@ -424,8 +428,22 @@ if (skipMotherduck) {
             github: null,
             name: null,
           });
+          const link = mdLinkFlightToGitHub({
+            flightId,
+            github: 'example/data@main:flights/daily',
+            includeConfig: true,
+            includeSchedule: false,
+          });
           const summary = await describeColumns(mdListFlights());
-          for (const sync of [create, update]) {
+          expect(summary).toContain('github_link');
+          for (const helper of [
+            mdPauseFlightGitHubLink,
+            mdResumeFlightGitHubLink,
+            mdUnlinkFlightFromGitHub,
+          ]) {
+            expect(await describeColumns(helper(flightId))).toEqual(summary);
+          }
+          for (const sync of [create, update, link]) {
             expect(await describeColumns(sync)).toEqual([
               ...summary,
               'github',
@@ -514,6 +532,14 @@ if (skipMotherduck) {
             )
           )
         ).toContain('box STRUCT');
+        expect(
+          await describeType(
+            mdPromptJev('My order never arrived', {
+              instructions: 'Does this request a refund?',
+              model: 'jev-1.16.0',
+            })
+          )
+        ).toBe('DOUBLE');
 
         const [identity] = await db.execute<{
           roles: string[];

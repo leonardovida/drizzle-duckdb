@@ -79,6 +79,10 @@ export type MotherDuckJevQuestion =
       criteria?: never;
     };
 
+/** Models MotherDuck documents for prompt_jev. Other names pass through. */
+export type MotherDuckJevModel =
+  'jev-latest' | 'jev-preview' | 'jev-1.14.0' | 'jev-1.16.0' | (string & {});
+
 export interface MotherDuckJevProbability {
   value: string;
   probability: number;
@@ -115,6 +119,11 @@ type NoSelectors = {
   multipleChoice?: never;
 };
 
+type JevModelOption = {
+  /** Defaults to `jev-latest` on MotherDuck. Pin a version to keep behavior fixed. */
+  model?: MotherDuckJevModel;
+};
+
 type JevQuestionOptions = NoSelectors & {
   questions: string | Record<string, MotherDuckJevQuestion>;
   instructions?: never;
@@ -147,8 +156,8 @@ type JevSingleQuestionOptions = {
     })
 );
 
-export type MotherDuckPromptJevOptions =
-  JevQuestionOptions | JevBoxOptions | JevSingleQuestionOptions;
+export type MotherDuckPromptJevOptions = JevModelOption &
+  (JevQuestionOptions | JevBoxOptions | JevSingleQuestionOptions);
 
 type JevQuestionResult<Q> = Q extends { type: 'choice' }
   ? MotherDuckJevChoiceResult
@@ -430,6 +439,11 @@ export function mdPromptJev<O extends MotherDuckPromptJevOptions>(
 
   const { expression: inputExpression, imageInput } = textOrImageInput(input);
   const batchSize = batchSizeArg(options.batchSize, imageInput);
+  const model =
+    options.model === undefined
+      ? undefined
+      : sql`, model := ${constant(requireText(options.model, 'model'))}`;
+  const trailing = sql`${batchSize ?? sql``}${model ?? sql``}`;
 
   if (options.questions !== undefined) {
     if (typeof options.questions === 'string' && !options.questions.trim()) {
@@ -439,9 +453,7 @@ export function mdPromptJev<O extends MotherDuckPromptJevOptions>(
       typeof options.questions === 'string'
         ? sql`${constant(options.questions)}::JSON`
         : constantQuestions(options.questions, imageInput);
-    return sql`prompt_jev(${inputExpression}, questions := ${questions}${
-      batchSize ?? sql``
-    })`;
+    return sql`prompt_jev(${inputExpression}, questions := ${questions}${trailing})`;
   }
 
   if (options.box !== undefined) {
@@ -450,7 +462,7 @@ export function mdPromptJev<O extends MotherDuckPromptJevOptions>(
     }
     return sql`prompt_jev(${inputExpression}, box := ${constant(
       requireText(options.box, 'box')
-    )})`;
+    )}${trailing})`;
   }
 
   const args: SQL[] = [
@@ -473,5 +485,5 @@ export function mdPromptJev<O extends MotherDuckPromptJevOptions>(
     );
   }
 
-  return sql`prompt_jev(${sql.join(args, sql`, `)}${batchSize ?? sql``})`;
+  return sql`prompt_jev(${sql.join(args, sql`, `)}${trailing})`;
 }

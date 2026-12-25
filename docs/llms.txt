@@ -209,6 +209,8 @@ GitHub sync and usage, with a current MotherDuck extension for DuckDB 2.0.1:
 - mdListGitHubInstallations() lists readable repositories.
 - mdCreateFlightFromGitHub({ github: 'owner/repo@main:flights/daily' }) and mdUpdateFlightFromGitHub({ flightId }) sync once and can post a GitHub check. includeConfig and includeSchedule apply flight.metadata.json and default to false.
 - On update, null or omitted github and name keep the current ones. A missing requirements.txt or chart.mmd clears the dependencies or chart. With includeConfig, missing config and secret names are cleared too.
+- mdLinkFlightToGitHub({ flightId, github }) links a Flight to a branch or tag, so every push syncs it. Whoever can push there changes code that runs as the owner. The synced fields are locked while linked. mdUpdateFlightFromGitHub({ flightId }) then syncs from the link right away.
+- mdPauseFlightGitHubLink(flightId), mdResumeFlightGitHubLink(flightId) and mdUnlinkFlightFromGitHub(flightId) manage the link. Resuming replaces edits made to synced fields while paused. Summary rows carry github_link with its state and last error, NULL when not linked.
 - Read the synced commit from origin?.github?.commit_sha.
 - mdFlightUsage() returns one row per reported successful run, with flight_hours. It needs query history access. Use mdListFlightRuns(flightId) for failed runs.
 
@@ -220,7 +222,7 @@ Identity, roles, tokens and files:
 
 AI functions:
 
-- mdPromptJev(input, options) classifies text or images. It needs a @duckdb/node-api 1.5.5 or newer client. Modes: instructions alone (yes or no probability), choice, score, noul, multipleChoice, box, or a questions record. The SQL result type follows the options.
+- mdPromptJev(input, options) classifies text or images. It needs a @duckdb/node-api 1.5.5 or newer client. Modes: instructions alone (yes or no probability), choice, score, noul, multipleChoice, box, or a questions record. The SQL result type follows the options. model picks the Jev release: jev-latest (default), jev-preview, jev-1.14.0 or jev-1.16.0.
 - Image input is a Uint8Array, one { image, name?, format? } object or a list of { name, image, format }. A SQL expression alone is text, so wrap a BLOB column as { image: column }. Constant images must be under 4 MiB, column and read_blob images under 8 MiB. box needs image input, and batchSize is not allowed with images.
 - mdPrompt(input, options) builds prompt() with model, temperature, reasoningEffort, struct, structDescr, jsonSchema or returnType. Pass the decoded type as a generic for structured output.
 

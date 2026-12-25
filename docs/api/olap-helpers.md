@@ -482,11 +482,52 @@ const refresh = mdUpdateFlightFromGitHub({ flightId: created.flight_id });
 await db.execute(sql`select * from ${refresh}`);
 ```
 
-- `github` takes `owner/repo[@ref][:path]`. The defaults are the repository's default branch and root folder. On update, omitting `github` or passing `null` reuses the most recent GitHub source. Pass a source when updating an inline Flight from GitHub for the first time.
+- `github` takes `owner/repo[@ref][:path]`. The defaults are the repository's default branch and root folder. On update, omitting `github` or passing `null` syncs a [linked Flight](#link-a-flight-to-github) from its link, and otherwise reuses the most recent GitHub source. Pass a source when updating an inline Flight from GitHub for the first time.
 - Each call syncs the source once. On update, a missing `requirements.txt` or `chart.mmd` clears the corresponding dependencies or chart.
 - Both settings flags default to false. Set `includeConfig: true` to apply configuration, secret names, access token name, runtime limit and instance size from `flight.metadata.json`. **On update, this clears configuration and secret names omitted from the file.** Set `includeSchedule: true` to apply its `schedule_cron`. An empty string clears the schedule.
 - On create, the name defaults to the metadata name or folder name. On update, omitting `name` or passing `null` keeps the current name. An empty name is invalid.
 - Both calls return a Flight summary with `github` and a nullable `check_run_url`. An unchanged sync can keep the same version. Both `mdListFlightVersions()` and `mdGetFlightVersion()` expose `origin.github` with the repository, path, ref, commit SHA, optional commit subject and tree SHA. A version created directly has a null `origin`. Older extensions omit the column.
+
+### Link a Flight to GitHub
+
+`mdLinkFlightToGitHub()` keeps a Flight you own in sync with a folder on a
+branch or tag. MotherDuck syncs it right away, then after every push. Like the
+other GitHub helpers, it needs the current MotherDuck extension for DuckDB
+2.0.1.
+
+```typescript
+import { sql } from 'drizzle-orm';
+import {
+  mdLinkFlightToGitHub,
+  mdListFlights,
+  type MotherDuckFlightGitHubSyncRow,
+} from '@duckdbfan/drizzle-duckdb';
+
+const [linked] = await db.execute<MotherDuckFlightGitHubSyncRow>(sql`
+  select * from ${mdLinkFlightToGitHub({
+    flightId: '80000000-0000-0000-0000-000000000001',
+    github: 'acme/data@main:flights/daily',
+    includeConfig: true,
+  })}
+`);
+console.log(linked.github_link?.state);
+
+const failed = await db.execute(sql`
+  select flight_name, github_link.error
+  from ${mdListFlights()}
+  where github_link.state = 'sync_failed'
+`);
+```
+
+- **Anyone who can push to the branch or tag changes code that runs with the Flight owner's access.** Protect the branch in GitHub.
+- The ref must be a branch or a tag. A commit SHA is rejected. Without a ref, the link uses the branch that is the default at that moment and does not follow a later change.
+- While the link is active, you can only change the source, dependencies and chart in GitHub. `includeConfig` and `includeSchedule` extend that to the settings and the schedule. The name stays editable.
+- `mdUpdateFlightFromGitHub({ flightId })` syncs a linked Flight right away with the link's own settings.
+- `mdPauseFlightGitHubLink(flightId)` stops syncing and unlocks the fields. `mdResumeFlightGitHubLink(flightId)` starts again and replaces edits made to synced fields in between. `mdUnlinkFlightFromGitHub(flightId)` removes the link and keeps the current version. All three return the Flight summary.
+- Summary rows, such as those from `mdListFlights()` and `mdGetFlight()`, include `github_link` with the repository, ref, path, settings flags, `state`, `last_synced_sha` and `error`. It is null for a Flight that is not linked, and older extensions omit the column.
+- MotherDuck does not retry the link call. After a timeout, read `github_link` before you call it again.
+
+See the MotherDuck docs for [link states and sync behavior](https://motherduck.com/docs/sql-reference/motherduck-sql-reference/flights/md-link-flight-to-github/).
 
 ### Query Flight usage
 

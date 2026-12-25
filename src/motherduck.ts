@@ -126,6 +126,30 @@ export type MotherDuckGuideVersionRow = {
   created_at: Date | string;
 };
 
+export type MotherDuckFlightGitHubLinkState =
+  | 'in_sync'
+  | 'syncing'
+  | 'sync_failed'
+  | 'folder_not_found'
+  | 'broken'
+  | 'paused';
+
+/** The GitHub folder a Flight stays in sync with. */
+export type MotherDuckFlightGitHubLink = {
+  repo_full_name: string;
+  /** The full ref, such as `refs/heads/main` or `refs/tags/v1`. */
+  ref: string;
+  /** Empty for the repository root. */
+  path: string;
+  include_config: boolean;
+  include_schedule: boolean;
+  state: MotherDuckFlightGitHubLinkState | (string & {});
+  /** The commit last read, which can be newer than the current version's. */
+  last_synced_sha: string | null;
+  /** Why the last sync failed. */
+  error: string | null;
+};
+
 export type MotherDuckFlightSummaryRow = {
   flight_id: string;
   flight_name: string;
@@ -136,6 +160,8 @@ export type MotherDuckFlightSummaryRow = {
   created_at: Date | string;
   updated_at: Date | string;
   owner_name?: string | null;
+  /** Absent on older clients and NULL for a Flight that is not linked. */
+  github_link?: MotherDuckFlightGitHubLink | null;
 };
 
 /**
@@ -429,8 +455,24 @@ export interface MotherDuckCreateFlightFromGitHubOptions extends FlightGitHubOpt
 
 export interface MotherDuckUpdateFlightFromGitHubOptions extends FlightGitHubOptions {
   flightId: string | SQLWrapper;
-  /** Omit or pass NULL to reuse the last GitHub source for this Flight. */
+  /**
+   * Omit or pass NULL to sync a linked Flight from its link, or to reuse the
+   * last GitHub source of any other Flight. MotherDuck rejects a source for a
+   * linked Flight unless its link is paused.
+   */
   github?: string | SQLWrapper | null;
+}
+
+export interface MotherDuckLinkFlightToGitHubOptions extends Omit<
+  FlightGitHubOptions,
+  'name'
+> {
+  flightId: string | SQLWrapper;
+  /**
+   * owner/repo[@ref][:path], where ref is a branch or tag. Omit ref for the
+   * branch that is the default when you link.
+   */
+  github: string | SQLWrapper;
 }
 
 export interface MotherDuckRunFlightOptions {
@@ -1163,10 +1205,8 @@ function flightGitHubParams(
   options:
     | MotherDuckCreateFlightFromGitHubOptions
     | MotherDuckUpdateFlightFromGitHubOptions
+    | MotherDuckLinkFlightToGitHubOptions
 ): NamedParameter[] {
-  if (typeof options.name === 'string' && !options.name.trim()) {
-    throw new Error('MotherDuck Flight name must not be empty');
-  }
   if (typeof options.github === 'string' && !options.github.trim()) {
     throw new Error('MotherDuck Flight GitHub source must not be empty');
   }
@@ -1174,8 +1214,23 @@ function flightGitHubParams(
     { name: 'github', value: options.github },
     { name: 'include_config', value: options.includeConfig },
     { name: 'include_schedule', value: options.includeSchedule },
-    { name: 'name', value: options.name },
   ];
+}
+
+function flightGitHubNameParam(
+  name: string | SQLWrapper | null | undefined
+): NamedParameter {
+  if (typeof name === 'string' && !name.trim()) {
+    throw new Error('MotherDuck Flight name must not be empty');
+  }
+  return { name: 'name', value: name };
+}
+
+function flightGitHubIdParam(flightId: string | SQLWrapper): NamedParameter {
+  if (flightId == null || (typeof flightId === 'string' && !flightId.trim())) {
+    throw new Error('MotherDuck Flight ID is required');
+  }
+  return { name: 'flight_id', value: flightId };
 }
 
 /** Create a Flight from a GitHub folder and return the commit read. */
@@ -1185,28 +1240,66 @@ export function mdCreateFlightFromGitHub(
   if (options.github == null) {
     throw new Error('MotherDuck Flight GitHub source is required');
   }
-  return motherDuckNamedFunction(
-    'md_create_flight_from_github',
-    flightGitHubParams(options)
-  );
+  return motherDuckNamedFunction('md_create_flight_from_github', [
+    ...flightGitHubParams(options),
+    flightGitHubNameParam(options.name),
+  ]);
 }
 
 /**
  * Re-read a GitHub folder once. Missing requirements.txt or chart.mmd clears
- * the corresponding field. An unchanged Flight can keep its version.
+ * the corresponding field. An unchanged Flight can keep its version. For a
+ * linked Flight, the link's settings replace `includeConfig` and
+ * `includeSchedule` unless the link is paused.
  */
 export function mdUpdateFlightFromGitHub(
   options: MotherDuckUpdateFlightFromGitHubOptions
 ): SQL {
-  if (
-    options.flightId == null ||
-    (typeof options.flightId === 'string' && !options.flightId.trim())
-  ) {
-    throw new Error('MotherDuck Flight ID is required');
-  }
   return motherDuckNamedFunction('md_update_flight_from_github', [
-    { name: 'flight_id', value: options.flightId },
+    flightGitHubIdParam(options.flightId),
     ...flightGitHubParams(options),
+    flightGitHubNameParam(options.name),
+  ]);
+}
+
+/**
+ * Link a Flight you own to a GitHub branch or tag. It syncs now and after
+ * every push, so whoever can push there changes code that runs as you. The
+ * fields the link syncs are locked until you pause or remove it.
+ */
+export function mdLinkFlightToGitHub(
+  options: MotherDuckLinkFlightToGitHubOptions
+): SQL {
+  if (options.github == null) {
+    throw new Error('MotherDuck Flight GitHub source is required');
+  }
+  return motherDuckNamedFunction('md_link_flight_to_github', [
+    flightGitHubIdParam(options.flightId),
+    ...flightGitHubParams(options),
+  ]);
+}
+
+/** Stop syncing a linked Flight and unlock its fields. Returns the Flight summary. */
+export function mdPauseFlightGitHubLink(flightId: string | SQLWrapper): SQL {
+  return motherDuckNamedFunction('md_pause_flight_github_link', [
+    flightGitHubIdParam(flightId),
+  ]);
+}
+
+/**
+ * Resume a paused link. The next sync replaces edits made to synced fields
+ * while it was paused. Returns the Flight summary.
+ */
+export function mdResumeFlightGitHubLink(flightId: string | SQLWrapper): SQL {
+  return motherDuckNamedFunction('md_resume_flight_github_link', [
+    flightGitHubIdParam(flightId),
+  ]);
+}
+
+/** Remove a Flight's link and keep its current version. Returns the Flight summary. */
+export function mdUnlinkFlightFromGitHub(flightId: string | SQLWrapper): SQL {
+  return motherDuckNamedFunction('md_unlink_flight_from_github', [
+    flightGitHubIdParam(flightId),
   ]);
 }
 
