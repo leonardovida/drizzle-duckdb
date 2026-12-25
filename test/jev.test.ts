@@ -460,3 +460,44 @@ test('prompt_jev sends plain strings as labels when criteria mix both forms', ()
     })
   ).toThrow(/choice items must be strings or \{ label, description \} objects/);
 });
+
+test('prompt_jev inlines the model in every mode', () => {
+  const image = sql`content`;
+  const cases: [SQL, string][] = [
+    [
+      mdPromptJev(sql`message`, {
+        instructions: "Team's queue?",
+        choice: ['billing', 'sales'],
+        batchSize: 2,
+        model: 'jev-1.16.0',
+      }),
+      "prompt_jev(CAST(message AS VARCHAR), 'Team''s queue?', choice := ['billing', 'sales'], batch_size := 2, model := 'jev-1.16.0')",
+    ],
+    [
+      mdPromptJev(sql`message`, {
+        questions: { refund: { type: 'noul', instructions: 'Refund?' } },
+        model: 'jev-preview',
+      }),
+      "prompt_jev(CAST(message AS VARCHAR), questions := {'refund': {type: 'noul', instructions: 'Refund?'}}, model := 'jev-preview')",
+    ],
+    [
+      mdPromptJev({ image }, { box: 'the total', model: 'jev-latest' }),
+      "prompt_jev(CAST(content AS BLOB), box := 'the total', model := 'jev-latest')",
+    ],
+  ];
+  for (const [call, expected] of cases) {
+    const query = dialect.sqlToQuery(call);
+    expect(query.sql).toBe(expected);
+    expect(query.params).toEqual([]);
+  }
+});
+
+test('prompt_jev passes newer models through and rejects an empty one', () => {
+  const options = { instructions: 'Refund?', model: 'jev-9.0.0' };
+  const call = mdPromptJev('message', options);
+  expect(dialect.sqlToQuery(call).sql).toContain("model := 'jev-9.0.0')");
+  expectTypeOf(call).toEqualTypeOf<SQL<number | null>>();
+  expect(() =>
+    mdPromptJev('message', { instructions: 'Refund?', model: '' })
+  ).toThrow(/model must be a non-empty string/);
+});
