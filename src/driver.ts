@@ -635,9 +635,8 @@ export class DuckDBDatabase<
    * Returns the number of rows appended.
    *
    * The appender has no RETURNING or ON CONFLICT, and it cannot take values
-   * that a column encodes as SQL, such as structs. Outside a transaction a
-   * failure can leave earlier rows of the batch in the table. Use
-   * `db.transaction((tx) => tx.appendRows(...))` for all or nothing.
+   * that a column encodes as SQL, such as structs. A failure leaves none of the
+   * batch in the table.
    */
   appendRows<TTable extends PgTable>(
     table: TTable,
